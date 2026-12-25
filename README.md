@@ -84,4 +84,4 @@ Open the folder in VS Code and press **F5**. In the new window, open any project
 Agent Map has no telemetry and makes no network requests itself. The log of Claude's activity stays in your project, in `.claude/agent-map/`. Only **Find missing links** sends anything: it runs your own Claude Code, after you confirm, and what that reads goes to Anthropic through your account.
 
 ## License
-[MIT](LICENSE)
+[MIT](LICENSE), by codeDemolish

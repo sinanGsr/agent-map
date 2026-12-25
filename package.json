@@ -2,8 +2,9 @@
   "name": "agent-map",
   "displayName": "Agent Map",
   "description": "See what your AI coding agent is doing: your code as a live diagram of how data flows from the database through the backend to every screen.",
-  "version": "0.0.1",
-  "publisher": "agent-map",
+  "version": "0.0.2",
+  "publisher": "codeDemolish",
+  "author": "codeDemolish",
   "license": "MIT",
   "icon": "resources/icon.png",
   "repository": {
