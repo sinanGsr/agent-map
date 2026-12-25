@@ -1,0 +1,691 @@
+// One file in, plain facts out: which functions it has, what it imports, which URLs it calls, which
+// routes it declares, which tables it touches, where it navigates. Nothing here looks at other files,
+// so the result can be cached per file. link.ts turns the facts of all files into the graph.
+import { anchored, callArgs, clean, identifiers, lineCounter, matchBracket, receiverStart, wordStart, type Cleaned, type Lang } from './text';
+import type { FlowOp } from '../shared/flow';
+import { extractColumns, type ColumnFact } from './columns';
+import { extractWire, type WireFact } from './wire';
+
+/** A function, method or top-level value. Links are traced unit by unit, not file by file: otherwise a
+ *  screen using one function of a big api.ts would seem to call every endpoint in it. */
+export interface Unit {
+  name: string;
+  start: number;
+  end: number;
+  ids: string[];
+  /** Classes it creates: `X(...)`, `new X`, `<X />`. Only then do the constructor and initState of X run. */
+  makes: string[];
+  /** Runs without being called by name (constructor, initState, build…). */
+  auto: boolean;
+}
+
+/** A string in the code, or the name of a constant that holds one (resolved in link.ts). */
+export interface Ref {
+  text?: string;
+  constant?: string;
+}
+
+export interface FileFacts {
+  lang: Lang;
+  /** Every identifier in the file. */
+  ids: string[];
+  imports: string[];
+  /** Local name -> import specifier it came from (JS only). */
+  bindings: Record<string, string>;
+  reexports: string[];
+  units: Unit[];
+  classes: string[];
+  supers: string[];
+  constants: Record<string, string>;
+  calls: { pos: number; line: number; method: string; url: Ref; callable?: boolean }[];
+  routes: {
+    pos: number;
+    end: number;
+    line: number;
+    method: string;
+    path: string;
+    /** Identifiers of the handler argument, or the handler unit's name. */
+    handler: string[];
+    kind: 'http' | 'callable' | 'job';
+    /** Collection that triggers the job. */
+    trigger?: string;
+  }[];
+  mounts: { prefix: string; ids: string[] }[];
+  stores: { pos: number; line: number; name: Ref; op: FlowOp; engine: string; param?: { unit: string; index: number } }[];
+  /** Calls with a plain name as argument, `usePaged("trips")`: matched with helpers whose `stores` have a `param`. */
+  named: { pos: number; line: number; callee: string; index: number; name: Ref }[];
+  /** Tables declared here: migrations, ORM models. `model` is the class the code uses for it. */
+  tables: { name: string; model?: string; engine: string; line: number }[];
+  navs: { pos: number; line: number; target: Ref }[];
+  /** Router entries: key -> component names seen in the entry. */
+  navDefs: { key: Ref; components: string[]; path: boolean }[];
+  /** Widget / view classes that look like a whole screen (Dart, Kotlin, Swift). */
+  screenClasses: { name: string; line: number }[];
+  /** Visible UI pieces, and where the file uses other components: together they make the preview of a screen. */
+  wire: WireFact[];
+  uses: { name: string; pos: number }[];
+  columns: ColumnFact[];
+}
+
+export const LANG_BY_EXT: Record<string, Lang> = {
+  js: 'js', jsx: 'js', ts: 'js', tsx: 'js', mjs: 'js', cjs: 'js', vue: 'js', svelte: 'js',
+  dart: 'dart', go: 'go', py: 'py', kt: 'jvm', java: 'jvm', swift: 'swift', php: 'php', sql: 'sql', prisma: 'prisma',
+};
+
+const KEYWORDS = new Set(
+  'if for while switch catch return await new else do try function throw typeof super with when guard case assert in is as'.split(' '),
+);
+const AUTO = new Set(
+  ('build initState onInit onReady didChangeDependencies createState constructor init __init__ viewDidLoad ' +
+    'onCreate onViewCreated onCreateView componentDidMount setup mounted created body').split(' '),
+);
+const STR = `(?:'([^'\\n]*)'|"([^"\\n]*)"|\`([^\`]*)\`)`;
+const CONST = `([A-Za-z_][\\w.]*)`;
+/** A string literal or a (dotted) constant. Groups: 3 string forms, 1 constant. */
+const ARG = `(?:[rf]?${STR}|${CONST})`;
+
+/** `config.COL.members` -> "COL.members". The owner tells it apart from other things called "members". */
+const qualified = (name: string | undefined) => name?.split('.').slice(-2).join('.');
+const refOf = (m: RegExpExecArray, at: number): Ref => {
+  const text = m[at] ?? m[at + 1] ?? m[at + 2];
+  return text !== undefined ? { text } : { constant: qualified(m[at + 3]) };
+};
+
+function* matches(re: RegExp, s: string): Generator<RegExpExecArray> {
+  re.lastIndex = 0;
+  for (let m = re.exec(s); m; m = re.exec(s)) {
+    yield m;
+    if (m[0] === '') re.lastIndex++;
+  }
+}
+
+export function extract(src: string, lang: Lang): FileFacts {
+  const c = clean(src, lang);
+  const line = lineCounter(src);
+  const f: FileFacts = {
+    lang, ids: identifiers(c.mask), imports: [], bindings: {}, reexports: [], units: [], classes: [], supers: [], constants: {}, calls: [],
+    routes: [], mounts: [], stores: [], named: [], tables: [], navs: [], navDefs: [], screenClasses: [], wire: [], uses: [], columns: [],
+  };
+  f.columns = extractColumns(c, lang);
+  if (lang === 'sql') {
+    sqlTables(c.code, f, line);
+    return f;
+  }
+  if (lang === 'prisma') {
+    for (const m of matches(/^\s*model\s+(\w+)\s*\{([^}]*)\}/gm, c.code)) {
+      const mapped = /@@map\(\s*(?:name:\s*)?"([^"]+)"/.exec(m[2])?.[1];
+      f.tables.push({ name: mapped ?? m[1], model: m[1], engine: 'Database', line: line(m.index + m[0].search(/\S/)) });
+    }
+    return f;
+  }
+  imports(c, f);
+  units(c, f);
+  classes(c, f, line);
+  // Dart: class R { static const login = '/login' }. JS: const COL = { members: 'members' }.
+  const owners = [...matches(/^(?:export\s+)?(?:abstract\s+|final\s+)*(?:class|enum|object|const)\s+(\w+)[^{;\n]*\{/gm, c.mask)].map((m) => ({
+    name: m[1], start: m.index, end: matchBracket(c.mask, m.index + m[0].length - 1),
+  }));
+  for (const m of matches(/\b([A-Za-z_]\w*)\s*(?::\s*(?:string|String)\s*)?[:=]\s*(?:'([^'\n]{1,160})'|"([^"\n]{1,160})")/g, c.code)) {
+    const value = m[2] ?? m[3];
+    f.constants[m[1]] ??= value;
+    const owner = owners.find((o) => o.start < m.index && m.index < o.end);
+    if (owner) f.constants[`${owner.name}.${m[1]}`] ??= value;
+  }
+  routes(c, f, line);
+  calls(c, f, line);
+  stores(c, f, line);
+  tableParams(c, f, line);
+  navigation(c, f, line);
+  if (lang === 'js' || lang === 'dart' || lang === 'jvm' || lang === 'swift') {
+    f.wire = extractWire(c, lang);
+    f.uses = componentUses(c.mask, lang);
+  }
+  return f;
+}
+
+// ---------- structure ----------
+
+function imports(c: Cleaned, f: FileFacts): void {
+  const add = (s: string) => f.imports.push(s);
+  if (f.lang === 'js') {
+    for (const m of matches(/\b(import|export)\s+(?:type\s+)?([\w$*\s{},]*?)\s*from\s*['"]([^'"\n]+)['"]/g, c.code)) {
+      add(m[3]);
+      if (m[1] === 'export') f.reexports.push(m[3]);
+      else for (const name of boundNames(m[2])) f.bindings[name] = m[3];
+    }
+    for (const m of matches(/(?:\b(?:const|let|var)\s+([\w$\s{},:]+?)\s*=\s*(?:await\s+)?)?\b(?:require|import)\(\s*['"]([^'"\n]+)['"]/g, c.code)) {
+      add(m[2]);
+      if (m[1]) for (const name of boundNames(m[1])) f.bindings[name] = m[2];
+    }
+    // const Home = lazy(() => import('./Home'))
+    for (const m of matches(/\b(?:const|let)\s+(\w+)\s*=\s*(?:\w+\.)?(?:lazy|dynamic|loadable)\w*\(\s*\(\)\s*=>\s*import\(\s*['"]([^'"\n]+)['"]/g, c.code)) {
+      f.bindings[m[1]] = m[2];
+    }
+  } else if (f.lang === 'dart') {
+    for (const m of matches(/^\s*(import|export|part)\s+['"]([^'"\n]+)['"]/gm, c.code)) {
+      add(m[2]);
+      if (m[1] === 'export') f.reexports.push(m[2]);
+    }
+  } else if (f.lang === 'go') {
+    for (const m of matches(/^\s*(?:import\s+)?(?:[\w.]+\s+)?"([\w.\-/]+)"\s*$/gm, c.code)) add(m[1]);
+  } else if (f.lang === 'py') {
+    for (const m of matches(/^\s*from\s+([\w.]+)\s+import\s+(\([^)]*\)|[^\n]+)/gm, c.code)) {
+      add(m[1]);
+      for (const name of m[2].match(/\w+/g) ?? []) add(m[1].endsWith('.') ? m[1] + name : `${m[1]}.${name}`);
+    }
+    for (const m of matches(/^\s*import\s+([\w.]+)/gm, c.code)) add(m[1]);
+  }
+}
+
+/** `A, { B, C as D, E: F }` -> A B D F */
+function boundNames(s: string): string[] {
+  return s
+    .split(/[{},]/)
+    .map((p) => p.trim().split(/\s+as\s+|\s*:\s*/).pop()!.replace(/^type\s+/, '').trim())
+    .filter((p) => /^[\w$]+$/.test(p));
+}
+
+const makes = (mask: string) => [
+  ...new Set([...matches(/<([A-Z]\w+)[\s/>]|\b([A-Z]\w+)\s*(?:<[\w\s,?<]{1,60}>+)?\(/g, mask)].map((m) => m[1] ?? m[2])),
+];
+
+/** `<LoginForm …>` in JSX, `LoginForm(…)` in Dart, Kotlin and Swift. */
+function componentUses(mask: string, lang: Lang): FileFacts['uses'] {
+  const re = lang === 'js' ? /<([A-Z]\w+)(?=[\s/>])/g : /\b([A-Z]\w+)\(/g;
+  return [...matches(re, mask)].slice(0, 400).map((m) => ({ name: m[1], pos: m.index }));
+}
+
+function units(c: Cleaned, f: FileFacts): void {
+  const seen = new Set<number>();
+  const add = (name: string, start: number, bodyFrom = start) => {
+    if (seen.has(start) || KEYWORDS.has(name)) return;
+    seen.add(start);
+    const end = f.lang === 'py' ? pythonEnd(c.mask, start) : statementEnd(c.mask, bodyFrom);
+    f.units.push({ name, start, end, ids: identifiers(c.mask.slice(start, end)), makes: makes(c.mask.slice(start, end)), auto: AUTO.has(name) });
+  };
+  const byRegex = (re: RegExp) => {
+    for (const m of matches(re, c.mask)) add(m[1], m.index);
+  };
+  /** `modifiers name(params) {`: check what follows the parameters to tell a definition from a call. */
+  const methods = (indent: string, after: RegExp) => {
+    const re = new RegExp(`^${indent}(?:[\\w<>?,.@\\[\\]]+[ \\t]+){0,6}(\\w+)(?:<[^>\\n(]*>)?\\(`, 'gm');
+    for (const m of matches(re, c.mask)) {
+      if (KEYWORDS.has(m[0].trim().split(/\s+/)[0]) || KEYWORDS.has(m[1])) continue;
+      const close = matchBracket(c.mask, m.index + m[0].length - 1);
+      const rest = after.exec(c.mask.slice(close, close + 160));
+      if (rest) add(m[1], m.index, close + rest[0].length - 1);
+    }
+  };
+
+  switch (f.lang) {
+    case 'js':
+      if (c.mask.includes('function')) byRegex(/^[ \t]{0,2}(?:export\s+)?(?:default\s+)?(?:async\s+)?function\*?\s+(\w+)/gm);
+      byRegex(/^(?:export\s+)?(?:const|let|var)\s+(\w+)/gm);
+      byRegex(/^(?:module\.)?exports\.(\w+)\s*=/gm);
+      byRegex(/^[ \t]{1,4}(\w+)\s*[:=]\s*(?:async\s*)?(?:\(|function|\w+\s*=>)/gm);
+      methods('[ \\t]{1,4}', /^\s*(?::[^{;=\n]+)?\{/);
+      break;
+    case 'dart':
+      methods('[ \\t]{0,2}', /^\s*(?:async\*?\s*|sync\*\s*)?(?:\{|=>)/);
+      byRegex(/^[ \t]{0,2}(?:[\w<>?,.]+[ \t]+){0,5}get\s+(\w+)/gm);
+      byRegex(/^[ \t]{0,2}(?:(?:static|final|late|const|var)\s+)+(?:[\w<>?,.]+[ \t]+){0,4}?(\w+)\s*=/gm);
+      break;
+    case 'go':
+      byRegex(/^func\s+(?:\([^)]*\)\s*)?(\w+)/gm);
+      byRegex(/^(?:var|const)\s+(\w+)/gm);
+      break;
+    case 'py':
+      byRegex(/^[ \t]*(?:async\s+)?def\s+(\w+)/gm);
+      break;
+    case 'jvm':
+      byRegex(/^[ \t]*(?:[\w@]+\s+)*fun\s+(?:<[^>]*>\s*)?(?:\w+\.)?(\w+)/gm);
+      methods('[ \\t]{1,4}', /^\s*(?:throws [\w, .]+)?\{/);
+      break;
+    case 'swift':
+      byRegex(/^[ \t]*(?:[\w@]+\s+)*func\s+(\w+)/gm);
+      byRegex(/^[ \t]*var\s+(body)\b/gm);
+      break;
+    case 'php':
+      byRegex(/^[ \t]*(?:\w+\s+)*function\s+(\w+)/gm);
+      break;
+  }
+  f.units.sort((a, b) => a.start - b.start || b.end - a.end);
+  // `const api = { login: () => …, signup: () => … }` is a container: its members are the units, or
+  // using api.login would count as using all of it. Anything nested in a function belongs to that
+  // function: names like `mutationFn` or `onSuccess` say nothing outside of it.
+  const kept: Unit[] = [];
+  for (const [i, u] of f.units.entries()) {
+    const container =
+      /^\s*(?:export\s+)?(?:const|let|var)\s+\w+[^=\n]*=\s*(?:Object\.freeze\(\s*)?\{/.test(c.mask.slice(u.start, u.start + 300)) &&
+      (f.units[i + 1]?.start ?? Infinity) < u.end;
+    const outer = kept[kept.length - 1];
+    if (!container && !(outer && u.start < outer.end)) kept.push(u);
+  }
+  f.units = kept;
+}
+
+/** End of a statement or definition in a brace language: the first line break outside all brackets. */
+function statementEnd(mask: string, start: number): number {
+  let depth = 0;
+  for (let i = start; i < mask.length; i++) {
+    const ch = mask[i];
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      if (--depth < 0) return i;
+    } else if (depth === 0 && (ch === ';' || (ch === ',' && /^[ \t]*\n/.test(mask.slice(i + 1, i + 40))))) return i; // "," ends an object member
+    else if (depth === 0 && ch === '\n') {
+      const next = /\S/.exec(mask.slice(i, i + 200))?.[0];
+      const prev = mask.slice(Math.max(start, i - 60), i).trimEnd().slice(-1);
+      // `=\n value`, `foo\n  .bar()`, `foo()\n{`: the statement goes on.
+      if (!(next && '.?:{=&|+'.includes(next)) && !(prev && '=>(+&|:?'.includes(prev))) return i;
+    }
+  }
+  return mask.length;
+}
+
+function pythonEnd(mask: string, start: number): number {
+  const indent = /^[ \t]*/.exec(mask.slice(start))![0].length;
+  const colon = matchBracket(mask, mask.indexOf('(', start));
+  const re = /\n([ \t]*)(?=[^\s)\]}])/g;
+  re.lastIndex = colon;
+  for (let m = re.exec(mask); m; m = re.exec(mask)) if (m[1].length <= indent) return m.index;
+  return mask.length;
+}
+
+function classes(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
+  if (f.lang === 'go') return;
+  for (const m of matches(/\b(?:class|struct|interface|protocol|mixin|object)\s+(\w+)([^{;\n]*(?:\n[^{;\n]*){0,2})/g, c.mask)) {
+    f.classes.push(m[1]);
+    const supers = m[2].match(/[A-Z]\w+/g) ?? [];
+    f.supers.push(...supers);
+    const looksLikeScreen = /(Screen|Page|View|Activity|Fragment|ViewController)$/.test(m[1]);
+    const isWidget =
+      f.lang === 'dart'
+        ? /extends\s+(?:\w*(?:Stateless|Stateful|Consumer|Hook)\w*|GetView|GetWidget|GetResponsiveView)\b/.test(m[2])
+        : f.lang === 'swift'
+          ? /:\s*.*\b(View|UIViewController|\w+ViewController)\b/.test(m[2])
+          : f.lang === 'jvm' && /(Activity|Fragment)\b/.test(m[2]);
+    if (looksLikeScreen && isWidget) f.screenClasses.push({ name: m[1], line: line(m.index) });
+  }
+  if (f.lang === 'jvm') {
+    // Jetpack Compose: a screen is a function.
+    for (const m of matches(/@Composable\s+(?:\w+\s+)*fun\s+(\w+Screen)\b/g, c.mask)) {
+      f.screenClasses.push({ name: m[1], line: line(m.index) });
+      f.classes.push(m[1]);
+    }
+  }
+  for (const u of f.units) if (f.classes.includes(u.name)) u.auto = true; // constructors
+}
+
+// ---------- backend routes ----------
+
+const VERBS = 'get|post|put|patch|delete';
+
+function routes(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
+  const { code, mask } = c;
+  const add = (pos: number, end: number, method: string, path: string, handler: string[], kind: 'http' | 'callable' | 'job' = 'http', trigger?: string) =>
+    f.routes.push({ pos, end, line: line(pos), method: method.toUpperCase(), path, handler, kind, trigger });
+  /** Handler = the last argument. The ones before it are middleware, whose tables are not the route's. */
+  const fromCall = (m: RegExpExecArray, method: string, path: string, kind: 'http' | 'callable' | 'job' = 'http', trigger?: string) => {
+    const open = m.index + m[0].indexOf('(', m[0].search(/\(/));
+    const args = callArgs(mask, open);
+    const last = args[args.length - 1];
+    add(m.index, matchBracket(mask, open), method, path, last ? identifiers(mask.slice(last.start, last.end)) : [], kind, trigger);
+    return args.length;
+  };
+  const nextUnit = (pos: number) => f.units.find((u) => u.start >= pos || (u.start <= pos && u.end > pos && u.start > pos - 200));
+
+  if (f.lang === 'js') {
+    if (/\b(express|Router|fastify|Fastify|Hono|Koa|restify)\s*(?:\.Router\s*)?[(<]/.test(mask) || /['"](express|fastify|hono|koa|@koa\/router|restify)['"]/.test(code)) {
+      const re = new RegExp(`\\b(\\w*(?:app|server|router|routes?|fastify|api))\\.(${VERBS}|all)\\(\\s*${STR}`, 'gi');
+      for (const m of matches(re, code)) {
+        const path = m[3] ?? m[4] ?? m[5];
+        const open = m.index + m[0].indexOf('(');
+        if (!path.startsWith('/') && path !== '*') continue;
+        if (callArgs(mask, open).length < 2) continue; // app.get('port') reads a setting
+        fromCall(m, m[2].toLowerCase() === 'all' ? 'ANY' : m[2], path);
+      }
+      for (const m of matches(new RegExp(`\\.route\\(\\s*${STR}\\s*\\)`, 'g'), code)) {
+        const path = m[1] ?? m[2] ?? m[3];
+        const chain = mask.slice(m.index + m[0].length, statementEnd(mask, m.index));
+        for (const v of matches(new RegExp(`\\.(${VERBS})\\(`, 'g'), chain)) {
+          const at = m.index + m[0].length + v.index;
+          const open = at + v[0].length - 1;
+          const last = callArgs(mask, open).pop();
+          add(at, matchBracket(mask, open), v[1], path, last ? identifiers(mask.slice(last.start, last.end)) : []);
+        }
+      }
+      for (const m of matches(new RegExp(`\\.(?:use|register|route)\\(\\s*${STR}\\s*,`, 'g'), code)) {
+        const open = m.index + m[0].indexOf('(');
+        const last = callArgs(mask, open).pop();
+        if (last) {
+          const text = code.slice(last.start, last.end);
+          const inline = /require\(\s*['"]([^'"]+)/.exec(text)?.[1];
+          f.mounts.push({ prefix: m[1] ?? m[2] ?? m[3], ids: inline ? [inline] : identifiers(mask.slice(last.start, last.end)) });
+        }
+      }
+    }
+    // NestJS
+    const base = new RegExp(`@Controller\\(\\s*(?:\\{[^}]*path:\\s*)?${STR}?`).exec(code);
+    if (base) {
+      const prefix = base[1] ?? base[2] ?? base[3] ?? '';
+      for (const m of matches(new RegExp(`@(Get|Post|Put|Patch|Delete|All)\\(\\s*${STR}?\\s*\\)`, 'g'), code)) {
+        const u = f.units.find((x) => x.start > m.index);
+        add(m.index, u?.end ?? m.index, m[1] === 'All' ? 'ANY' : m[1], `${prefix}/${m[2] ?? m[3] ?? m[4] ?? ''}`, u ? [u.name] : []);
+      }
+    }
+    // Firebase functions: v1 (functions.https.onCall) and v2 (onCall)
+    for (const m of matches(/(?:export\s+const\s+|exports\.)(\w+)\s*=\s*([\w.\s()'"{}:,/$-]{0,300}?)\b(onCall|onRequest|onSchedule|onRun|onDocument\w+|onValue\w+|onCreate|onUpdate|onDelete|onWrite|onMessagePublished|onObject\w+)\s*(?:<[^(]*>)?\(/g, code)) {
+      const open = m.index + m[0].length - 1;
+      const end = matchBracket(mask, open);
+      const http = m[3] === 'onCall' || m[3] === 'onRequest';
+      const trigger = http ? undefined : /['"`]\/?([\w-]+)\/\{/.exec(m[2] + code.slice(open, open + 300))?.[1];
+      add(m.index, end, http ? 'POST' : m[3] === 'onSchedule' || m[3] === 'onRun' ? 'CRON' : 'ON', m[1], identifiers(mask.slice(open, end)), http ? 'callable' : 'job', trigger);
+    }
+    // node-cron
+    for (const m of matches(/\bcron\.schedule\(\s*['"]([^'"]+)['"]/g, code)) fromCall(m, 'CRON', m[1], 'job');
+  } else if (f.lang === 'go') {
+    // chi: r.Route("/x", func(r chi.Router) { ... }) prefixes everything inside its range.
+    const scopes = [...matches(/\.Route\(\s*"([^"]*)"\s*,\s*func/g, code)].map((m) => ({
+      start: m.index, end: matchBracket(mask, m.index + 6), prefix: m[1],
+    }));
+    // gin, echo, fiber: v1 := r.Group("/v1")
+    const groups: Record<string, string> = {};
+    for (const m of matches(/\b(\w+)\s*:?=\s*(\w+)\.(?:Group|PathPrefix)\(\s*"([^"]*)"/g, code)) groups[m[1]] = (groups[m[2]] ?? '') + m[3];
+    const prefix = (pos: number, recv: string) =>
+      scopes.filter((s) => s.start < pos && pos < s.end).map((s) => s.prefix).join('') + (groups[recv] ?? '');
+    for (const m of matches(/\b(\w+)\.(Get|Post|Put|Patch|Delete|GET|POST|PUT|PATCH|DELETE|HandleFunc|Handle|Any)\(\s*"([^"\n]*)"\s*,/g, code)) {
+      if (!/^(?:[A-Z]+ )?\//.test(m[3]) && m[3] !== '') continue;
+      const inline = /^([A-Z]+) (\/.*)$/.exec(m[3]); // net/http 1.22: "GET /x"
+      const end = matchBracket(mask, m.index + m[0].indexOf('('));
+      const chained = /^\s*\.Methods\(\s*(?:"([A-Z]+)"|http\.Method(\w+))/.exec(code.slice(end, end + 80)); // gorilla/mux
+      const method = inline?.[1] ?? chained?.[1] ?? chained?.[2] ?? (/^(Handle|HandleFunc|Any)$/.test(m[2]) ? 'ANY' : m[2]);
+      fromCall(m, method, prefix(m.index, m[1]) + (inline?.[2] ?? m[3]));
+    }
+  } else if (f.lang === 'py') {
+    const prefixes: Record<string, string> = {};
+    for (const m of matches(/\b(\w+)\s*=\s*(?:APIRouter|Blueprint)\(([^)]*)\)/g, code)) {
+      prefixes[m[1]] = /(?:url_)?prefix\s*=\s*['"]([^'"]*)/.exec(m[2])?.[1] ?? '';
+    }
+    for (const m of matches(/@(\w+)\.(get|post|put|patch|delete|route|websocket)\(\s*['"]([^'"\n]*)['"]([^\n]*)/g, code)) {
+      const u = nextUnit(m.index + 1);
+      const flask = /methods\s*=\s*\[\s*['"](\w+)/.exec(m[4])?.[1];
+      add(m.index, u?.end ?? m.index, m[2] === 'route' ? flask ?? 'GET' : m[2] === 'websocket' ? 'ANY' : m[2], (prefixes[m[1]] ?? '') + m[3], u ? [u.name] : []);
+    }
+    for (const m of matches(/\.include_router\(\s*(\w+(?:\.\w+)?)[^)]*?prefix\s*=\s*['"]([^'"]*)/g, code)) f.mounts.push({ prefix: m[2], ids: m[1].split('.') });
+    if (/\burlpatterns\b/.test(code)) {
+      for (const m of matches(/\b(?:re_)?path\(\s*r?['"]([^'"\n]*)['"]\s*,\s*([\w.]+)/g, code)) {
+        if (m[2] !== 'include') add(m.index, m.index, 'ANY', '/' + m[1].replace(/[\^$]/g, ''), m[2].split('.'));
+      }
+    }
+  } else if (f.lang === 'jvm') {
+    const classAt = code.search(/\b(?:class|interface)\s+\w+/);
+    const base = /@RequestMapping\(\s*(?:(?:value|path)\s*=\s*)?"([^"]*)"/.exec(code.slice(0, Math.max(0, classAt)))?.[1] ?? '';
+    for (const m of matches(/@(Get|Post|Put|Patch|Delete)Mapping(?:\(\s*(?:(?:value|path)\s*=\s*)?(?:"([^"]*)")?)?/g, code)) {
+      const u = f.units.find((x) => x.start > m.index);
+      add(m.index, u?.end ?? m.index, m[1], `${base}/${m[2] ?? ''}`, u ? [u.name] : []);
+    }
+  } else if (f.lang === 'php') {
+    for (const m of matches(/\bRoute::(get|post|put|patch|delete|any)\(\s*['"]([^'"\n]*)['"]/g, code)) {
+      const open = m.index + m[0].indexOf('(');
+      const action = code.slice(open, matchBracket(mask, open));
+      const ids = [...(/(\w+)::class/.exec(action)?.slice(1) ?? []), ...(/['"@](\w+)['"]\s*\]?\s*\)$/.exec(action)?.slice(1) ?? [])];
+      add(m.index, matchBracket(mask, open), m[1] === 'any' ? 'ANY' : m[1], '/' + m[2].replace(/^\//, ''), ids);
+    }
+  }
+}
+
+// ---------- frontend calls ----------
+
+const NOT_HTTP = /(params|headers|cookies?|storage|cache|map|set|formdata|prefs|preferences|registry|config)$/i;
+const looksLikeUrl = (s: string) => /^(https?:\/\/|\/|\$|\\\()/.test(s) && s.length > 1;
+
+// `base + '/path'`: skip the base. The path is what matters.
+const PLUS = `(?:[\\w.!?]+\\s*\\+\\s*)?`;
+const URI = `(?:Uri\\.parse\\(\\s*|Uri\\.https?\\([^,)]*,\\s*|URL\\(string:\\s*|new URL\\(\\s*)?`;
+const METHOD_CALL = new RegExp(`([\\w)\\]]+)[!?]?\\s*\\.\\s*(${VERBS}|getUri|postUri)(?:<[^()]{0,240}>)?\\(\\s*${URI}${PLUS}${ARG}`, 'y');
+const METHOD_ANCHOR = new RegExp(`\\.\\s*(?:${VERBS}|getUri|postUri)[(<]`, 'g');
+const FETCH_CALL = new RegExp(`(?<![<\\w])(\\w*(?:fetch|request|axios|api|http)\\w*)(?:<[^()]{0,240}>)?\\(\\s*${URI}${PLUS}(?:${STR}|((?:[A-Z]\\w*\\.)+\\w+))`, 'iy');
+const FETCH_ANCHOR = /fetch|request|axios|api|http/gi;
+
+function calls(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
+  const { code, mask } = c;
+  const inRoute = (pos: number) => f.routes.some((r) => r.pos <= pos && pos < r.pos + 12);
+  const seen = new Set<number>();
+  const add = (pos: number, method: string, url: Ref, callable = false) => {
+    if (mask[pos] === ' ' || seen.has(pos) || inRoute(pos)) return; // blank in the mask: inside a string
+    seen.add(pos);
+    f.calls.push({ pos, line: line(pos), method, url, callable });
+  };
+  if (f.lang !== 'go' && f.lang !== 'php') {
+    // api.get('/x'), http.post(Uri.parse('$base/x')), dio.get(Endpoints.login)
+    for (const m of anchored(METHOD_CALL, METHOD_ANCHOR, receiverStart, code)) {
+      if (NOT_HTTP.test(m[1])) continue;
+      const url = refOf(m, 3);
+      const known = /(api|axios|http|client|dio|request|fetch|service|instance)\w*$/i.test(m[1]);
+      if (url.text !== undefined ? !looksLikeUrl(url.text) && !(known && /^[\w-]+\/[\w$]/.test(url.text)) : !known) continue;
+      add(m.index, m[2].replace('Uri', '').toUpperCase(), url);
+    }
+    // fetch(`${base}/x`, { method: 'POST' }), apiFetch<T>('/x'), axios({...})
+    for (const m of anchored(FETCH_CALL, FETCH_ANCHOR, wordStart, code)) {
+      const text = m[2] ?? m[3] ?? m[4];
+      if (text !== undefined && !looksLikeUrl(text)) continue;
+      const open = m.index + m[0].indexOf('(');
+      const rest = code.slice(open, matchBracket(mask, open));
+      const method = /\bmethod\s*:\s*['"](\w+)['"]/.exec(rest)?.[1] ?? /,\s*['"](GET|POST|PUT|PATCH|DELETE)['"]/.exec(rest)?.[1];
+      // apiPost('/x'), or the verb as an argument, or plain fetch, which defaults to GET.
+      const verb = /(get|post|put|patch|delete)/i.exec(m[1].replace(/fetch|request|axios|api|http/gi, ' '))?.[1];
+      add(m.index, (method ?? verb)?.toUpperCase() ?? (m[1] === 'fetch' ? 'GET' : 'ANY'), text !== undefined ? { text } : { constant: qualified(m[5]) });
+    }
+    for (const m of matches(/\baxios(?:\.request)?\(\s*\{/g, code)) {
+      const open = m.index + m[0].length - 1;
+      const body = code.slice(open, matchBracket(mask, open));
+      const url = new RegExp(`\\burl\\s*:\\s*${PLUS}${ARG}`).exec(body);
+      if (url) add(m.index, /\bmethod\s*:\s*['"](\w+)/.exec(body)?.[1].toUpperCase() ?? 'GET', refOf(url, 1));
+    }
+    // The project's own helpers: download(`/api/statement?…`), post('/v1/x'). The path gives them away.
+    const hasApiPath = /\/(api|v\d)\/\w/.test(code);
+    for (const m of hasApiPath ? matches(/\b\w+(?:<[^()]{0,240}>)?\(\s*(?:'([^'\n]*)'|"([^"\n]*)"|`([^`]*)`)/g, code) : []) {
+      const text = m[1] ?? m[2] ?? m[3];
+      if (!/^(?:\$\{[^}]*\}|\$\w+)?\/(api|v\d)\/\w/.test(text) || f.calls.some((x) => x.pos <= m.index && m.index < x.pos + 200 && x.url.text === text)) continue;
+      if (/^(use|route|register|path|include|startsWith|includes|test|match)\b/.test(m[0])) continue;
+      const verb = /^\w*?(get|post|put|patch|delete)/i.exec(m[0])?.[1];
+      add(m.index, verb?.toUpperCase() ?? 'ANY', { text });
+    }
+    // Retrofit
+    if (f.lang === 'jvm' || f.lang === 'dart') {
+      for (const m of matches(/@(GET|POST|PUT|PATCH|DELETE)\(\s*['"]([^'"\n]+)['"]/g, code)) add(m.index, m[1], { text: '/' + m[2].replace(/^\//, '') });
+    }
+    for (const m of matches(new RegExp(`\\bhttpsCallable(?:<[^()]*>)?\\(\\s*(?:\\w+\\s*,\\s*)?${ARG}`, 'g'), code)) add(m.index, 'POST', refOf(m, 1), true);
+  }
+}
+
+// ---------- database ----------
+
+const WRITE = /\.(set|add|update|delete|push|remove|insert|upsert|create|createMany|updateMany|deleteMany|save|destroy|insertOne|insertMany|updateOne|deleteOne|findOneAndUpdate|findByIdAndUpdate|findByIdAndDelete|setData|addDocument|updateChildren|setValue|removeValue)\s*\(|\b(setDoc|addDoc|updateDoc|deleteDoc)\s*\(/;
+const READ = /\.(get|snapshots|onSnapshot|on|once|onValue|where|stream|find\w*|select|count|aggregate|valueChanges|getDocuments|addSnapshotListener|observe|limit|orderBy)\s*\(|\b(getDocs?|onSnapshot|query|onValue)\s*\(/;
+
+const opOf = (s: string): FlowOp | undefined => {
+  const w = WRITE.test(s);
+  const r = READ.test(s);
+  return w && r ? 'both' : w ? 'write' : r ? 'read' : undefined;
+};
+
+function stores(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
+  const { code, mask } = c;
+  const add = (pos: number, name: Ref, engine: string, op?: FlowOp) => {
+    if (name.text !== undefined) {
+      name.text = name.text.replace(/^\//, '').split('/')[0];
+      if (!/^[\w.-]+$/.test(name.text)) return; // starts with an interpolation: unknown
+    } else if (!name.constant) return;
+    f.stores.push({ pos, line: line(pos), name, engine, op: op ?? around(pos) });
+  };
+  /** Read or write? Look at the rest of the statement, or, for `const x = db.ref('y')`, at all uses of x. */
+  const around = (pos: number): FlowOp => {
+    const end = Math.min(statementEnd(mask, pos), pos + 500);
+    const before = code.slice(Math.max(0, pos - 80), pos);
+    const direct = opOf(code.slice(pos, end).replace(/^[^)]*\)/, '')) ?? opOf(before.slice(Math.max(0, before.lastIndexOf(';'))).split('\n').slice(-2).join('\n'));
+    if (direct) return direct;
+    const name = /(\w+)\s*(?:=>|=)\s*[\w.()]*$/.exec(before)?.[1] ?? /get\s+(\w+)\s*=>\s*[\w.()\s]*$/.exec(before)?.[1];
+    if (name && name.length > 1) {
+      const uses = [...matches(new RegExp(`\\b${name}\\b[^;\\n]*(?:\\n\\s*\\.[^;\\n]*)*`, 'g'), code)].map((m) => m[0]).join('\n');
+      return opOf(uses) ?? 'read';
+    }
+    return 'read';
+  };
+
+  if (/firestore|firebase/i.test(code)) {
+    for (const m of matches(new RegExp(`\\b(?:collection|collectionGroup)(?:<[^()]*>)?\\(\\s*(?:(?!['"\`])[\\w.()]+\\s*,\\s*)?${ARG}\\s*[,)]`, 'g'), code)) add(m.index, refOf(m, 1), 'Firestore');
+    for (const m of matches(new RegExp(`(?<!\\.)\\bdoc\\(\\s*\\w+\\s*,\\s*${ARG}`, 'g'), code)) add(m.index, refOf(m, 1), 'Firestore');
+  } else if (/\.collection\(/.test(code)) {
+    for (const m of matches(new RegExp(`\\.collection(?:<[^()]*>)?\\(\\s*${ARG}\\s*[,)]`, 'g'), code)) add(m.index, refOf(m, 1), /mongo/i.test(code) ? 'MongoDB' : 'Firestore');
+  }
+  if (/firebase\/database|firebase_database|admin\.database\(|getDatabase|\bdatabase\(\)|FirebaseDatabase|\bdb\.ref\(/.test(code)) {
+    for (const m of matches(new RegExp(`(\\.)?\\b(?:ref|refFromURL|dbRef|databaseRef)\\(\\s*(?:(\\w+)\\s*,\\s*)?${STR}`, 'g'), code)) {
+      if (!m[1] && !m[2]) continue; // Vue's ref('') has neither a receiver nor a database argument
+      if (/storage|bucket/i.test((m[2] ?? '') + code.slice(Math.max(0, m.index - 30), m.index))) continue;
+      add(m.index, { text: m[3] ?? m[4] ?? m[5] }, 'Realtime DB');
+    }
+  }
+  if (/supabase/i.test(code)) {
+    for (const m of matches(new RegExp(`\\.from\\(\\s*${STR}\\s*\\)`, 'g'), code)) add(m.index, { text: m[1] ?? m[2] ?? m[3] }, 'Supabase');
+  }
+  for (const m of matches(/\bprisma\w*\.(\w+)\.(\w+)\(/g, mask)) {
+    if (!m[1].startsWith('$')) add(m.index, { text: m[1][0].toUpperCase() + m[1].slice(1) }, 'Database', WRITE.test(`.${m[2]}(`) ? 'write' : 'read');
+  }
+
+  // ORM models. Uses of the model class are found in link.ts, once all models are known.
+  const model = (re: RegExp, engine: string, name = 1, cls = 1) => {
+    for (const m of matches(re, code)) f.tables.push({ name: m[name], model: m[cls], engine, line: line(m.index) });
+  };
+  model(/\bmongoose\.model(?:<[^(]*>)?\(\s*['"](\w+)['"]/g, 'MongoDB');
+  if (/mongoose/.test(code)) model(/(?<!mongoose\.)\bmodel(?:<[^(]*>)?\(\s*['"](\w+)['"]/g, 'MongoDB');
+  model(/\bsequelize\.define\(\s*['"](\w+)['"]/g, 'Database');
+  model(/@Entity\(\s*(?:name\s*=\s*)?\{?\s*(?:name:\s*)?['"](\w+)['"][^)]*\)[\s\S]{0,200}?\bclass\s+(\w+)/g, 'Database', 1, 2);
+  model(/\b(?:const|let)\s+(\w+)\s*=\s*(?:pg|mysql|sqlite)Table\(\s*['"](\w+)['"]/g, 'Database', 2, 1);
+  model(/^class\s+(\w+)\([^)]*\bmodels\.Model\b/gm, 'Database');
+  for (const m of matches(/__tablename__\s*=\s*['"](\w+)['"]/g, code)) {
+    const cls = [...matches(/^class\s+(\w+)/gm, code.slice(0, m.index))].pop()?.[1];
+    f.tables.push({ name: m[1], model: cls, engine: 'Database', line: line(m.index) });
+  }
+  if (f.lang === 'php') model(/\bclass\s+(\w+)\s+extends\s+Model\b/g, 'Database');
+
+  // Queries are often glued together from several strings, so WITH names count for the whole file.
+  const ctes = cteNames(c.strings.map((s) => s.text).join('\n'));
+  for (const s of c.strings) if (s.text.length > 12) for (const q of sqlUses(s.text, ctes)) add(s.pos + q.pos, { text: q.name }, 'SQL', q.op);
+}
+
+const NAME_ARG = /^\s*(?:\w+:\s*)?(?:['"`]([\w-]{2,60})['"`]|([A-Z]\w*\.\w+))\s*$/;
+
+/** `function usePaged(table) { … collection(db, table) }`: which table it is, only the caller knows. */
+function tableParams(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
+  const typeFirst = f.lang === 'dart' || f.lang === 'jvm' || f.lang === 'php';
+  for (const s of f.stores) {
+    if (!s.name.constant || s.name.constant.includes('.')) continue;
+    const unit = f.units.find((u) => u.start <= s.pos && s.pos < u.end);
+    const open = unit ? c.mask.indexOf('(', c.mask.indexOf(unit.name, unit.start)) : -1;
+    if (!unit || open < 0 || open > s.pos) continue;
+    const params = callArgs(c.mask, open).map((a) => {
+      const names = c.mask.slice(a.start, a.end).split('=')[0].match(/\w+/g) ?? [];
+      return typeFirst ? names[names.length - 1] : names[0];
+    });
+    const index = params.indexOf(s.name.constant);
+    if (index >= 0) s.param = { unit: unit.name, index };
+  }
+  for (const m of matches(/\b([A-Za-z_]\w{2,})\s*(?:<[^()\n]{0,120}>)?\(/g, c.mask)) {
+    if (KEYWORDS.has(m[1]) || f.named.length > 3000) continue;
+    const open = m.index + m[0].length - 1;
+    // Cheap look first: most calls have no string or CONSTANT near the start.
+    if (!/['"`]|\b[A-Z]\w*\.\w/.test(c.code.slice(open, open + 160))) continue;
+    callArgs(c.mask, open).slice(0, 4).forEach((a, index) => {
+      const arg = NAME_ARG.exec(c.code.slice(a.start, a.end));
+      if (arg) f.named.push({ pos: m.index, line: line(m.index), callee: m[1], index, name: arg[1] ? { text: arg[1] } : { constant: arg[2] } });
+    });
+  }
+}
+
+const SQL_WORDS = new Set('select set where the a an your this that unnest lateral only values information_schema generate_series jsonb_array_elements json_each each now all dual'.split(' '));
+
+/** Tables named in an SQL string. Keywords must be uppercase: "select from the list" is English. */
+export function sqlUses(sql: string, ctes: ReadonlySet<string> = cteNames(sql)): { name: string; op: FlowOp; pos: number }[] {
+  if (!/\b(SELECT\b[\s\S]*\bFROM|INSERT INTO|DELETE FROM|JOIN)\b|\bUPDATE\s+\S+\s+(?:\w+\s+)?SET\b/.test(sql)) return [];
+  const text = sql.replace(/--[^\n]*/g, (x) => ' '.repeat(x.length));
+  const out = new Map<string, { name: string; op: FlowOp; pos: number }>();
+  for (const m of matches(/\b(FROM|JOIN|INSERT INTO|UPDATE|DELETE FROM)\s+(?:ONLY\s+)?(?:["`]?\w+["`]?\.)?["`]?([A-Za-z_]\w+)\b["`]?(?!\s*\()/g, m0(text))) {
+    const name = m[2];
+    if (ctes.has(name.toLowerCase()) || SQL_WORDS.has(name.toLowerCase())) continue;
+    if (/\bEXTRACT\s*\([^)]*$/i.test(text.slice(Math.max(0, m.index - 40), m.index))) continue; // EXTRACT(x FROM col)
+    const op: FlowOp = /^(FROM|JOIN)$/.test(m[1]) ? 'read' : 'write';
+    const prev = out.get(name);
+    if (!prev) out.set(name, { name, op, pos: m.index });
+    else if (prev.op !== op) prev.op = 'both';
+  }
+  return [...out.values()];
+}
+/** Names defined by WITH: temporary results, not tables. */
+function cteNames(sql: string): Set<string> {
+  return new Set([...matches(/\b(\w+)\s+AS\s+(?:NOT\s+MATERIALIZED\s+|MATERIALIZED\s+)?\(/gi, sql)].map((m) => m[1].toLowerCase()));
+}
+/** "INSERT INTO x (" has a parenthesis after the name that is not a function call: hide it. */
+const m0 = (s: string) => s.replace(/(INSERT INTO\s+[\w."`]+\s*)\(/g, '$1 ');
+
+function sqlTables(code: string, f: FileFacts, line: (p: number) => number): void {
+  for (const m of matches(/\bCREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:["`]?\w+["`]?\.)?["`]?(\w+)/gi, code)) {
+    f.tables.push({ name: m[1], engine: 'SQL', line: line(m.index) });
+  }
+}
+
+// ---------- navigation ----------
+
+function navigation(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
+  const { code, mask } = c;
+  const nav = (pos: number, target: Ref) => {
+    if (target.text !== undefined || target.constant) f.navs.push({ pos, line: line(pos), target });
+  };
+  const def = (key: Ref, body: string, path: boolean) => {
+    const components = (body.match(/\b[A-Z]\w+/g) ?? []).filter((x) => !f.constants[x]);
+    f.navDefs.push({ key, components, path });
+  };
+
+  if (f.lang === 'js') {
+    for (const m of matches(/<(?:\w+\.)?(Screen|Route)\b/g, mask)) {
+      const next = mask.slice(m.index + 5).search(/<(?:\w+\.)?(?:Screen|Route)\b/);
+      const tag = code.slice(m.index, m.index + Math.min(next < 0 ? 600 : next + 5, 600));
+      const key = new RegExp(`\\b(?:name|path)=\\{?\\s*${ARG}`).exec(tag);
+      const comp = /\b(?:component|element|render)=\{([\s\S]*)/.exec(tag);
+      // `element={<Guard><Page/></Guard>}`: keep all names, link.ts takes the innermost screen.
+      if (comp && (key || /\bindex\b/.test(tag))) {
+        const from = m.index + comp.index + comp[0].indexOf('{');
+        const value = code.slice(from, Math.min(matchBracket(mask, from), m.index + tag.length + 200));
+        def(key ? refOf(key, 1) : { text: '/' }, value, m[1] === 'Route');
+      }
+    }
+    for (const m of matches(new RegExp(`\\bpath:\\s*${STR}([\\s\\S]{0,160}?)\\b(?:element|component):\\s*(<?[\\w./]+)`, 'g'), code)) {
+      if (!m[4].includes('path:')) def({ text: m[1] ?? m[2] ?? m[3] }, m[5], true);
+    }
+    for (const m of matches(new RegExp(`\\b(?:navigate|navigation\\??\\.(?:navigate|push|replace)|router\\.(?:push|replace)|redirect|history\\.push)\\(\\s*${ARG}`, 'g'), code)) nav(m.index, refOf(m, 1));
+    for (const m of matches(new RegExp(`\\b(?:href|to)=\\{?\\s*${ARG}`, 'g'), code)) nav(m.index, refOf(m, 1));
+    for (const m of matches(/\breset\(\s*\{[\s\S]{0,120}?name:\s*['"](\w+)['"]/g, code)) nav(m.index, { text: m[1] });
+  } else if (f.lang === 'dart') {
+    const starts = [...matches(/\b(?:GetPage|GoRoute)\s*(?:<[^>]*>)?\(/g, mask)];
+    starts.forEach((m, i) => {
+      const end = Math.min(starts[i + 1]?.index ?? Infinity, matchBracket(mask, m.index + m[0].length - 1));
+      const body = code.slice(m.index + m[0].length, end);
+      const key = new RegExp(`\\b(?:name|path):\\s*${ARG}`).exec(body);
+      const value = /\b(?:page|builder|pageBuilder):([\s\S]*)/.exec(body);
+      if (key && value) def(refOf(key, 1), value[1], true);
+    });
+    for (const m of matches(new RegExp(`${ARG}\\s*:\\s*\\(\\s*(?:BuildContext\\s+)?\\w+\\s*\\)\\s*=>\\s*(?:const\\s+)?([A-Z]\\w+)`, 'g'), code)) def(refOf(m, 1), m[5], true);
+    for (const m of matches(new RegExp(`\\b(?:Get\\.(?:toNamed|offNamed|offAllNamed|offAndToNamed)|pushNamed|pushReplacementNamed|pushNamedAndRemoveUntil|popAndPushNamed|(?:context|router|GoRouter\\.of\\(context\\))\\.(?:go|push|replace|goNamed|pushNamed))\\(\\s*(?:context\\s*,\\s*)?${ARG}`, 'g'), code)) nav(m.index, refOf(m, 1));
+    for (const m of matches(/\b(?:Get\.(?:to|off|offAll)|(?:MaterialPageRoute|CupertinoPageRoute|PageRouteBuilder)(?:<[^>]*>)?)\(([\s\S]{0,220}?)=>\s*(?:const\s+)?([A-Z]\w+)/g, code)) nav(m.index, { constant: m[2] });
+  } else if (f.lang === 'swift') {
+    for (const m of matches(/\bNavigationLink\([\s\S]{0,120}?\b([A-Z]\w+(?:View|Screen))\(/g, code)) nav(m.index, { constant: m[1] });
+  } else if (f.lang === 'jvm') {
+    for (const m of matches(/\bIntent\(\s*[\w@.]+\s*,\s*(\w+)::class/g, code)) nav(m.index, { constant: m[1] });
+    for (const m of matches(new RegExp(`\\bnavigate\\(\\s*${ARG}`, 'g'), code)) nav(m.index, refOf(m, 1));
+    for (const m of matches(new RegExp(`\\bcomposable\\(\\s*(?:route\\s*=\\s*)?${ARG}[^{]*\\{`, 'g'), code)) {
+      const open = m.index + m[0].length - 1;
+      def(refOf(m, 1), code.slice(open, matchBracket(mask, open)), true);
+    }
+  }
+}

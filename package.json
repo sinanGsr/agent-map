@@ -1,0 +1,236 @@
+{
+  "name": "agent-map",
+  "displayName": "Agent Map",
+  "description": "See what your AI coding agent is doing: your code as a live diagram of how data flows from the database through the backend to every screen.",
+  "version": "0.0.1",
+  "publisher": "agent-map",
+  "license": "MIT",
+  "icon": "resources/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sinanGsr/agent-map.git"
+  },
+  "homepage": "https://github.com/sinanGsr/agent-map#readme",
+  "bugs": {
+    "url": "https://github.com/sinanGsr/agent-map/issues"
+  },
+  "keywords": [
+    "claude code",
+    "ai agent",
+    "architecture",
+    "diagram",
+    "impact analysis"
+  ],
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Visualization",
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "commands": [
+      {
+        "command": "agentMap.open",
+        "title": "Open Map",
+        "category": "Agent Map",
+        "icon": "$(map)"
+      },
+      {
+        "command": "agentMap.impact",
+        "title": "What Breaks If I Change This File?",
+        "category": "Agent Map"
+      },
+      {
+        "command": "agentMap.open3d",
+        "title": "Open 3D Map",
+        "category": "Agent Map"
+      },
+      {
+        "command": "agentMap.refresh",
+        "title": "Refresh",
+        "category": "Agent Map"
+      },
+      {
+        "command": "agentMap.installHooks",
+        "title": "Turn On Recording of Claude (Install Hooks)",
+        "category": "Agent Map"
+      },
+      {
+        "command": "agentMap.removeHooks",
+        "title": "Turn Off Recording of Claude (Remove Hooks)",
+        "category": "Agent Map"
+      },
+      {
+        "command": "agentMap.selectChangeSet",
+        "title": "Show Change Set on Map",
+        "category": "Agent Map"
+      },
+      {
+        "command": "agentMap.hideFromMap",
+        "title": "Hide from Map",
+        "category": "Agent Map",
+        "icon": "$(eye-closed)"
+      },
+      {
+        "command": "agentMap.hideFolderFromMap",
+        "title": "Hide Folder from Map",
+        "category": "Agent Map"
+      },
+      {
+        "command": "agentMap.manageHidden",
+        "title": "Hidden Folders…",
+        "category": "Agent Map"
+      },
+      {
+        "command": "agentMap.showAllHidden",
+        "title": "Show All Hidden",
+        "category": "Agent Map"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "agentMap",
+          "title": "Agent Map",
+          "icon": "resources/agent-map.svg"
+        }
+      ]
+    },
+    "views": {
+      "agentMap": [
+        {
+          "id": "agentMap.changeSets",
+          "name": "Claude's Prompts"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "agentMap.changeSets",
+        "contents": "See how your screens, routes and tables connect. Works right away.\n[Open Map](command:agentMap.open)\nTo also see what Claude Code reads and changes, turn on recording. You review the exact settings change first, and the log stays on this computer.\n[Turn On Recording](command:agentMap.installHooks)\nAlready on? Start a new Claude Code session in this folder and send a prompt."
+      }
+    ],
+    "walkthroughs": [
+      {
+        "id": "start",
+        "title": "Get started with Agent Map",
+        "description": "See how your code connects, and what Claude changes in it.",
+        "steps": [
+          {
+            "id": "open",
+            "title": "Open the map",
+            "description": "Your database, backend and screens in one picture. Nothing to set up.\n[Open Map](command:agentMap.open)",
+            "media": {
+              "markdown": "resources/walkthrough/open.md"
+            },
+            "completionEvents": [
+              "onCommand:agentMap.open"
+            ]
+          },
+          {
+            "id": "record",
+            "title": "See what Claude does",
+            "description": "Cards light up as Claude Code reads and edits them. You review the settings change first.\n[Turn On Recording](command:agentMap.installHooks)",
+            "media": {
+              "markdown": "resources/walkthrough/record.md"
+            },
+            "completionEvents": [
+              "onCommand:agentMap.installHooks"
+            ]
+          },
+          {
+            "id": "impact",
+            "title": "Check what a change may break",
+            "description": "Open a source file, then ask which screens depend on it.\n[What Breaks If I Change This File?](command:agentMap.impact)",
+            "media": {
+              "markdown": "resources/walkthrough/impact.md"
+            },
+            "completionEvents": [
+              "onCommand:agentMap.impact"
+            ]
+          }
+        ]
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "agentMap.open",
+          "when": "view == agentMap.changeSets",
+          "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "agentMap.selectChangeSet",
+          "when": "false"
+        },
+        {
+          "command": "agentMap.hideFromMap",
+          "when": "false"
+        },
+        {
+          "command": "agentMap.hideFolderFromMap",
+          "when": "false"
+        }
+      ],
+      "webview/context": [
+        {
+          "command": "agentMap.hideFromMap",
+          "when": "webviewId == 'agentMap' && agentMapPath",
+          "group": "1_hide@1"
+        },
+        {
+          "command": "agentMap.hideFolderFromMap",
+          "when": "webviewId == 'agentMap' && agentMapFolder",
+          "group": "1_hide@2"
+        },
+        {
+          "command": "agentMap.manageHidden",
+          "when": "webviewId == 'agentMap'",
+          "group": "2_manage@1"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "agentMap.impact",
+          "when": "!explorerResourceIsFolder",
+          "group": "9_agentMap@1"
+        },
+        {
+          "command": "agentMap.hideFromMap",
+          "group": "9_agentMap"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "agentMap.impact",
+          "when": "resourceScheme == file",
+          "group": "9_agentMap"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc -p . && tsc -p webview",
+    "test": "vitest run",
+    "package": "npm run typecheck && node esbuild.mjs --production && vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "@types/three": "^0.170.0",
+    "@types/vscode": "^1.90.0",
+    "@vscode/vsce": "^3.2.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
+  },
+  "dependencies": {
+    "three": "^0.170.0"
+  }
+}
