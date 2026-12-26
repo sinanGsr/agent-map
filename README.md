@@ -1,12 +1,12 @@
-# Agent Map
+# Agent Map: codebase visualization for VS Code, Cursor and Claude Code
 
-See how your code connects, and what Claude Code changes in it. Agent Map is an extension for VS Code and Cursor that draws your project as one picture: database at the top, backend in the middle, screens at the bottom, with arrows for the data that flows between them.
+See how your code connects, and what Claude Code changes in it. Agent Map is a free, open source extension for VS Code and Cursor that turns your codebase into a live architecture diagram: database at the top, backend in the middle, screens at the bottom, with arrows for the data that flows between them.
 
-![A bookshop app drawn by Agent Map: tables, routes and screens, with the checkout screen marked as edited](docs/map.png)
+![Codebase architecture diagram of a bookshop app in Agent Map: tables, routes and screens, with the checkout screen marked as edited](docs/map.png)
 
 - **Understand a project** without reading all of it: click a screen to see its routes and tables.
 - **Follow Claude Code** as it works: the cards it reads and edits light up, and you can replay each prompt.
-- **Check before you ship:** see which screens a change may affect.
+- **Check before you ship:** impact analysis shows which screens a change may affect.
 
 It runs on your computer: no account, no server, no telemetry.
 
@@ -36,12 +36,12 @@ This needs [Claude Code](https://claude.com/claude-code), and Node.js available 
 - Arrows point the way data moves: down is read, up is written.
 - Dashed routes are calls the frontend makes for which no backend code was found.
 
-## What breaks if I change this?
+## Impact analysis: what breaks if I change this?
 - Click any card, then **What breaks if I change this?**. Or right-click a file in the Explorer or editor: **What Breaks If I Change This File?**
 - After Claude has worked, **What may Claude's changes break?** (bottom bar) does the same for all files it changed.
 - Affected screens and routes turn amber and are listed with the line of code that connects them. It says "may be affected": it follows links in the code, it does not run anything, and it cannot follow links the map missed.
 
-## Replay what Claude did
+## Replay what Claude Code did
 Press play (or **Space**) at the bottom left to watch the last prompt step by step, or drag the slider. A violet dot moves to each card Claude read or changed. This needs the hooks, see "How it learns what Claude does" below.
 
 ## Backend and frontend in different folders
@@ -50,7 +50,7 @@ Open both in one workspace, or click **Add folder** and pick the other one. Adde
 ## Find missing links with AI
 For links the code reader cannot find, **Find missing links** asks *your own* Claude Code (read-only, after you confirm), or copies the question so you can paste it into any other AI. Its links are drawn dashed, with the reason, and can be removed.
 
-## What it can read
+## Supported frameworks and databases
 - Frontend: React, React Native, Next.js, Vue, Svelte, Flutter, Android, SwiftUI
 - Backend: Express, Fastify, Hono, NestJS, Next.js routes, Firebase Functions, Go (chi, gin, echo, gorilla, net/http), FastAPI, Flask, Django, Spring, Laravel
 - Data: SQL in code and migrations, Firestore, Realtime Database, Prisma, Drizzle, TypeORM, Sequelize, Mongoose, SQLAlchemy, Django, Eloquent, Supabase
