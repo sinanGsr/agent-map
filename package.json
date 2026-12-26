@@ -1,12 +1,16 @@
 {
   "name": "agent-map",
-  "displayName": "Agent Map",
-  "description": "See what your AI coding agent is doing: your code as a live diagram of how data flows from the database through the backend to every screen.",
-  "version": "0.0.2",
+  "displayName": "Agent Map: Codebase Visualization",
+  "description": "Your codebase as a live architecture diagram, from database to backend to screens. See what Claude Code changes and what a change may break.",
+  "version": "0.0.3",
   "publisher": "codeDemolish",
   "author": "codeDemolish",
   "license": "MIT",
   "icon": "resources/icon.png",
+  "galleryBanner": {
+    "color": "#0f1420",
+    "theme": "dark"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/sinanGsr/agent-map.git"

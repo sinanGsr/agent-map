@@ -15,6 +15,8 @@ It runs on your computer: no account, no server, no telemetry.
 ## Install
 You need VS Code 1.90 or newer, or Cursor.
 
+If you are reading this in the Extensions view, click **Install**. Otherwise:
+
 1. Download the `.vsix` file from the [latest release](https://github.com/sinanGsr/agent-map/releases/latest).
 2. In VS Code or Cursor, open the Command Palette (Cmd+Shift+P, or Ctrl+Shift+P on Windows and Linux) and run **Extensions: Install from VSIX…**. Pick the file.
 3. Open your project and run **Agent Map: Open Map** from the Command Palette, or click the Agent Map icon in the sidebar.
