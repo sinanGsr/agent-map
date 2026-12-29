@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseEventLine, splitLines, toWorkspaceRelative } from '../src/model/events';
+import { parseEventLine, splitLines, toWorkspaceRelative, toProjectRelative } from '../src/model/events';
 import { isExcluded } from '../src/model/exclude';
 
 const ROOT = '/work/app';
@@ -88,5 +88,18 @@ describe('hidden paths', async () => {
     expect(addHidden(['ios/Runner', 'android'], 'ios')).toEqual(['android', 'ios']);
     expect(addHidden(['ios'], 'ios/Runner')).toEqual(['ios']);
     expect(addHidden([], '/web/')).toEqual(['web']);
+  });
+});
+
+describe('toProjectRelative', () => {
+  it('names files of the other folders from the first one', () => {
+    const rel = (abs: string, root = '/w/app', others = ['/w/app', '/w/api', '/x/lib']) => toProjectRelative(abs, root, others);
+    expect(rel('/w/app/a.ts')).toBe('a.ts');
+    expect(rel('/w/api/src/b.ts')).toBe('../api/src/b.ts');
+    expect(rel('/x/lib/c.ts')).toBe('../../x/lib/c.ts');
+    expect(rel('/w/apiary/d.ts')).toBeUndefined();
+    expect(rel('/home/.claude/x')).toBeUndefined();
+    expect(rel('C:\\api\\b.ts', 'C:\\app', ['c:\\api'])).toBe('../api/b.ts');
+    expect(rel('D:\\api\\b.ts', 'C:\\app', ['D:\\api'])).toBeUndefined();
   });
 });

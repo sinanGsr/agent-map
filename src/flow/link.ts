@@ -18,7 +18,7 @@ interface Reached {
   calls: { file: string; fact: Fact<'calls'> }[];
   stores: { file: string; fact: Fact<'stores'> }[];
   navs: { file: string; fact: Fact<'navs'> }[];
-  models: { file: string; name: string; op: FlowOp; line: number }[];
+  models: { file: string; table: { name: string; engine: string }; op: FlowOp; line: number }[];
   files: Set<string>;
 }
 
@@ -34,7 +34,10 @@ class Linker {
   /** Class name -> files declaring it, and class name -> files extending / implementing it. */
   private readonly classFiles = new Map<string, string[]>();
   private readonly subclassFiles = new Map<string, string[]>();
-  private readonly models = new Map<string, { name: string; engine: string }>();
+  /** ORM class or variable -> the tables declared under that name. Two folders may use one name for two things. */
+  private readonly models = new Map<string, { file: string; name: string; engine: string }[]>();
+  /** Prisma model -> table, when the schema gives the table another name (@@map). */
+  private readonly prismaTables = new Map<string, string>();
   /** Constant name -> value, or null when files disagree. */
   private readonly constants = new Map<string, string | null>();
   private readonly screens = new Map<string, FlowNode>(); // by file
@@ -59,7 +62,12 @@ class Linker {
       }
       for (const c of f.classes) push(this.classFiles, c, key);
       for (const s of f.supers) push(this.subclassFiles, s, key);
-      for (const t of f.tables) if (t.model) this.models.set(t.model, { name: t.name, engine: t.engine });
+      for (const t of f.tables) {
+        if (!t.model) continue;
+        // Prisma models are used as prisma.user, which `stores` has. The bare name is only a type.
+        if (f.lang === 'prisma') this.prismaTables.set(`${key.split('/')[0]}/${t.model}`, t.name);
+        else this.models.set(t.model, [...(this.models.get(t.model) ?? []), { file: key, name: t.name, engine: t.engine }]);
+      }
       for (const [name, value] of Object.entries(f.constants)) {
         const prev = this.constants.get(name);
         this.constants.set(name, prev === undefined || prev === value ? value : null);
@@ -188,6 +196,11 @@ class Linker {
           const name = [...segs].reverse().find((s) => !/^[[:]/.test(s));
           const detail = segs.length > 0 && /^[[:]/.test(segs[segs.length - 1]);
           if (app || !(routed.get(key.split('/')[0]) ?? 0)) add(key, name ? humanize(name) + (detail ? ' detail' : '') : 'Home', 1, '/' + segs.join('/'));
+        } else if (this.fileRoute(key, rel, f) !== undefined) {
+          const path = this.fileRoute(key, rel, f)!;
+          const segs = path.split('/').filter(Boolean);
+          const name = [...segs].reverse().find((s) => !/^[[$:]/.test(s));
+          add(key, name ? humanize(name) + (/^[[$:]/.test(segs.at(-1)!) ? ' detail' : '') : 'Home', 1, '/' + segs.join('/'));
         } else if (!(routed.get(key.split('/')[0]) ?? 0) && /(?:^|\/)(screens|views)\//.test(rel) && /^[A-Z]/.test(base) && /\.(jsx|tsx|js|vue)$/.test(rel)) {
           // 3. No router found: trust the folder name.
           add(key, humanize(base));
@@ -196,6 +209,49 @@ class Linker {
         add(key, humanize(f.screenClasses[0].name), f.screenClasses[0].line);
       }
     }
+
+    // 4. An app without a router is one screen. Only where nothing else was found, or App would be drawn on top of its pages.
+    const withScreens = new Set([...this.screens.keys()].map((k) => this.packageOf(k).dir));
+    for (const [key, f] of this.project.files) {
+      if (f.lang !== 'js' || !/\/App\.(?:[jt]sx?|vue|svelte)$/.test(key)) continue;
+      const { dir, text } = this.packageOf(key);
+      if (withScreens.has(dir) || !/"(?:react|react-native|preact|vue|svelte|solid-js)"\s*:/.test(text)) continue;
+      withScreens.add(dir); // the first one: src/App.tsx and an example's App.tsx are not two apps
+      add(key, 'App');
+    }
+  }
+
+  /** The route of a file that is a page by its place: Expo Router, Remix, React Router's framework mode, TanStack. */
+  private fileRoute(key: string, rel: string, f: FileFacts): string | undefined {
+    if (f.fileRoute !== undefined) {
+      const segs = f.fileRoute.split('/').filter((s) => s && !/^[_(]/.test(s));
+      return /\/__root\./.test(rel) || (f.fileRoute !== '/' && !segs.length) ? undefined : segs.join('/');
+    }
+    if (!f.hasDefault) return undefined; // layouts aside, a page always has one; a route that only sends data has none
+    const at = /(?:^|\/)app\/(.+)\.[jt]sx?$/.exec(rel)?.[1];
+    if (!at) return undefined;
+    const pkg = this.packageOf(key).text;
+    if (/"expo-router"\s*:/.test(pkg)) {
+      const segs = at.split('/');
+      if (/^[_+]|\+api$/.test(segs.at(-1)!)) return undefined; // _layout, +not-found, users+api
+      return segs.filter((s) => !/^\(/.test(s)).join('/').replace(/(?:^|\/)index$/, '');
+    }
+    if (at.startsWith('routes/') && /"@(?:remix-run|react-router)\/(?:dev|react|node)"\s*:/.test(pkg)) {
+      // Flat files: books.$id.tsx is /books/:id, and a leading underscore groups pages without a place in the URL.
+      const segs = at.slice(7).replace(/\/(?:route|index)$/, '').split(/[./]/);
+      return segs.filter((s) => !s.startsWith('_') && s !== 'index').map((s) => s.replace(/_$/, '')).join('/');
+    }
+    return undefined;
+  }
+
+  /** The nearest package.json above a file. */
+  private packageOf(file: string): { dir: string; text: string } {
+    let best = '';
+    for (const key of this.project.manifests.keys()) {
+      const dir = key.slice(0, key.lastIndexOf('/') + 1);
+      if (key.endsWith('/package.json') && file.startsWith(dir) && dir.length > best.length) best = dir;
+    }
+    return { dir: best, text: this.project.manifests.get(`${best}package.json`) ?? '' };
   }
 
   /** `<Guard><Layout><Boats/></Layout></Guard>`: the innermost component we have a file for. */
@@ -344,6 +400,8 @@ class Linker {
       }
     }
 
+    /** Named without a word on what is done to it. Counts as a read, but only if nothing else says more. */
+    const mentioned: Reached['models'] = [];
     for (const file of new Set([start, ...activeUnits.keys(), ...topLevel])) {
       const f = this.project.files.get(file)!;
       const active = activeUnits.get(file);
@@ -369,11 +427,55 @@ class Linker {
         }
       }
       for (const fact of f.navs) if (live(fact.pos)) out.navs.push({ file, fact });
-      if (this.models.size && active) {
-        for (const u of active) for (const id of u.ids) if (this.models.has(id) && !f.tables.some((t) => t.model === id)) out.models.push({ file, name: id, op: 'read', line: 1 });
+      if (!this.models.size) continue;
+      const use = (id: string, from: number, to: number) => {
+        const table = this.models.has(id) && !f.tables.some((t) => t.model === id) ? this.modelIn(file, id) : undefined;
+        if (!table) return;
+        const ops = f.modelOps.filter((o) => o.name === id && o.pos >= from && o.pos < to);
+        if (ops.length) for (const o of ops) out.models.push({ file, table, op: o.op, line: o.line });
+        else mentioned.push({ file, table, op: 'read', line: 1 });
+      };
+      for (const u of active ?? []) for (const id of u.ids) use(id, u.start, u.end);
+      // A handler written right into the route is no function with a name of its own.
+      if (file === start && range && seed) for (const id of seed) use(id, range.start, range.end);
+    }
+    for (const m of mentioned) if (!out.models.some((o) => o.table.name === m.table.name)) out.models.push(m);
+    return out;
+  }
+
+  /**
+   * The table behind a name, if this file can really see the model. Otherwise every `users` list on a screen
+   * and every `type User` would seem to read the table.
+   */
+  private modelIn(file: string, id: string): { name: string; engine: string } | undefined {
+    const f = this.project.files.get(file)!;
+    if (f.typeOnly.includes(id)) return undefined;
+    const root = file.split('/')[0] + '/';
+    let found = this.models.get(id)!;
+    if (f.lang === 'jvm' || f.lang === 'swift' || f.lang === 'php') {
+      found = found.filter((m) => m.file.startsWith(root) && this.project.files.get(m.file)!.lang === f.lang); // no import paths to check
+    } else {
+      const spec = f.bindings[id];
+      const from = spec ? this.throughBarrels(this.resolver.resolve(file, spec)) : this.neighbours(file);
+      if (spec && !from.length) {
+        // An alias we cannot follow (tsconfig paths) may lead to the model; an installed package does not.
+        const name = spec.split('/').slice(0, spec.startsWith('@') ? 2 : 1).join('/');
+        const installed = [...this.project.manifests.values()].some((text) => text.includes(`"${name}"`));
+        found = installed ? [] : found.filter((m) => m.file.startsWith(root));
+      } else {
+        const sees = new Set(from);
+        for (const k of from) {
+          // models/index.js and models/__init__.py hand on what they import.
+          if (!/\/(?:index\.\w+|__init__\.py)$/.test(k)) continue;
+          for (const n of this.neighbours(k)) sees.add(n);
+          const dir = k.slice(0, k.lastIndexOf('/') + 1);
+          if (spec) for (const m of found) if (m.file.startsWith(dir)) sees.add(m.file);
+        }
+        found = found.filter((m) => sees.has(m.file));
       }
     }
-    return out;
+    // Two tables under one name: nobody knows which one.
+    return new Set(found.map((m) => m.name.toLowerCase())).size === 1 ? found[0] : undefined;
   }
 
   // ---------- previews ----------
@@ -427,12 +529,7 @@ class Linker {
 
   private isPhone(file: string): boolean {
     if (this.project.files.get(file)!.lang !== 'js') return true;
-    let best = '';
-    for (const key of this.project.manifests.keys()) {
-      const dir = key.slice(0, key.lastIndexOf('/') + 1);
-      if (key.endsWith('/package.json') && file.startsWith(dir) && dir.length > best.length) best = dir;
-    }
-    return /"(react-native|expo)"\s*:/.test(this.project.manifests.get(`${best}package.json`) ?? '');
+    return /"(react-native|expo)"\s*:/.test(this.packageOf(file).text);
   }
 
   private addColumns(): void {
@@ -465,12 +562,12 @@ class Linker {
 
   private linkData(id: string, r: Reached): void {
     for (const { file, fact } of r.stores) {
-      const name = this.text(fact.name, this.project.files.get(file)!)?.replace(/^\//, '').split('/')[0];
+      const said = this.text(fact.name, this.project.files.get(file)!)?.replace(/^\//, '').split('/')[0];
+      const name = (fact.prisma && this.prismaTables.get(`${file.split('/')[0]}/${said}`)) || said;
       if (name && /^[\w.-]+$/.test(name)) this.edge(id, this.table(name, fact.engine, file, fact.line).id, 'data', fact.op, file, fact.line);
     }
-    for (const { file, name, op, line } of r.models) {
-      const m = this.models.get(name)!;
-      this.edge(id, this.table(m.name, m.engine, file, line).id, 'data', op, file, line);
+    for (const { file, table, op, line } of r.models) {
+      this.edge(id, this.table(table.name, table.engine, file, line).id, 'data', op, file, line);
     }
   }
 

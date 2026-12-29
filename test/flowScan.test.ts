@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -95,4 +95,24 @@ describe('saved graph', () => {
     await writeFile(file, JSON.stringify({ key, graph: { nodes: 1 } }));
     expect(await loadGraph(file, key)).toBeUndefined();
   });
+});
+
+describe('what was not read', () => {
+  it('names the language it cannot read', async () => {
+    for (const f of ['a.rb', 'b.rb', 'c.cs']) await writeFile(path.join(dir, f), 'x');
+    const g = await new FlowScanner().scan([{ key: 'app', dir }], []);
+    expect([g.fileCount, g.unread, g.limit]).toEqual([0, { language: 'Ruby', files: 2 }, undefined]);
+  });
+
+  it('says when a project has too many files, and hiding a folder makes room', async () => {
+    await mkdir(path.join(dir, 'big'));
+    await mkdir(path.join(dir, 'z/deep'), { recursive: true });
+    await mapLimit(Array.from({ length: 12_001 }, (_, i) => i), 64, (i) => writeFile(path.join(dir, 'big', `f${i}.ts`), ''));
+    await writeFile(path.join(dir, 'z/deep/s.js'), "const app = require('express')();\napp.get('/deep', (req, res) => res.send(1));");
+    const scan = new FlowScanner();
+    const cut = await scan.scan([{ key: 'app', dir }], []);
+    expect([cut.limit, cut.nodes.length]).toEqual([12_001, 0]);
+    const all = await scan.scan([{ key: 'app', dir }], ['app/big']);
+    expect([all.limit, all.nodes.map((n) => n.label)]).toEqual([undefined, ['/deep']]);
+  }, 30_000);
 });

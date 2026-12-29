@@ -84,6 +84,8 @@ export type ChatItem =
       /** The change or command in full, as far as useful (clipped by the host). */
       diff?: { before: string; after: string };
       command?: string;
+      /** What the diff or command alone would hide: "Replaces all 7 places". */
+      notes?: string[];
       /** Present for AskUserQuestion: show the options instead of Allow / Deny. */
       questions?: ChatQuestion[];
       status: 'waiting' | 'allowed' | 'denied';

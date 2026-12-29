@@ -50,7 +50,7 @@ You type, *your own* Claude Code does the work, and the map shows where.
 1. Click into the box at the bottom and write what you want, for example: *Add a cancel button to the bookings screen*.
 2. Press **Enter**. The first time, a window names the folders Claude Code may work in. Click **Start Claude Code**.
 3. Watch the **AI agent** cursor. It moves to the screen, route or table Claude is working on, down to the button or field when that is clear from the code.
-4. When the cursor turns yellow and says **Needs your OK**, look at the change in the chat and click **Allow** or **Deny**.
+4. When the cursor turns yellow and says **Needs your OK**, look at the change in the chat and click **Allow** or **Deny**. If the map is hidden, a message tells you, and **Claude needs your OK** in the status bar brings you there.
 5. When it says **Done**, the screen on the map already shows the change.
 
 ![The AI agent cursor on the new "Cancel booking" button](docs/cursor.png)
@@ -126,11 +126,19 @@ Open both in one workspace, or click **Add folder** and pick the other one. Agen
 For links the code reader cannot find, **Find missing links** asks *your own* Claude Code (read-only, after you confirm), or copies the question so you can paste it into any other AI. Its links are drawn dashed, with the reason, and can be removed.
 
 ## Supported frameworks and databases
-- Frontend: React, React Native, Next.js, Vue, Svelte, Flutter, Android, SwiftUI
+- Frontend: Next.js, React (React Router, TanStack Router, Remix, or a single `App`), React Native (React Navigation, Expo Router), Vue, Nuxt pages, SvelteKit pages, Angular, Flutter, Android (Compose, activities), SwiftUI
 - Backend: Express, Fastify, Hono, NestJS, Next.js routes, Firebase Functions, Go (chi, gin, echo, gorilla, net/http), FastAPI, Flask, Django, Spring, Laravel
 - Data: SQL in code and migrations, Firestore, Realtime Database, Prisma, Drizzle, TypeORM, Sequelize, Mongoose, SQLAlchemy, Django, Eloquent, Supabase
 
-It reads patterns, not meaning, so unusual code can be missed.
+**Only in part**
+- NestJS with TypeORM: repositories injected in a constructor are not followed to their table
+- Django: function views work; class-based views, REST framework routers and `include()` prefixes do not
+- Flask, Fastify and Laravel: prefixes given when a blueprint, plugin or group is registered are missed
+- SQL in code counts only when its keywords are in capitals (`SELECT … FROM`)
+
+**Not yet:** tRPC, GraphQL, the server side of Nuxt, SvelteKit and Remix, Knex, Kysely, GORM, Ruby on Rails, .NET, Rust, Astro.
+
+It reads patterns, not meaning, so unusual code can be missed. Of a very large project, only the first 12,000 or so files are read; the bar below the map says so. To make room, right-click a folder you do not need and choose **Hide from Map**.
 
 The earlier 3D view is still there: **Agent Map: Open 3D Map**.
 
@@ -141,7 +149,7 @@ Run **Agent Map: Turn On Recording of Claude (Install Hooks)**. It shows the exa
 | Problem | Try this |
 |---|---|
 | The map does not open | Press **Cmd+Shift+P** and run **Agent Map: Open Map**. A folder must be open |
-| The map is empty | The app may be in another folder: click **Add folder** |
+| The map is empty | The app may be in another folder: click **Add folder**. Libraries, command line tools and [some frameworks](#supported-frameworks-and-databases) have nothing the map can draw yet; the chat still works |
 | "Claude Code was not found" | [Install Claude Code](https://claude.com/claude-code), sign in once in a terminal, then send the message again |
 | The button says "Choose model" | Click it and confirm. The list comes from your Claude Code, which has to start first |
 | A dropped picture opens in a tab | Hold **Shift** while you drag |

@@ -276,10 +276,27 @@ function drawNothing(): void {
   nothing.hidden = !none;
   world.hidden = none;
   if (!none) return;
+  const { fileCount, unread } = graph!;
+  const add = h('button', { onclick: () => vscode.postMessage({ type: 'linkFolder' }) }, 'Add folder');
+  const report = h('button', { class: 'text', title: 'Opens a form on GitHub in your browser', onclick: () => vscode.postMessage({ type: 'reportProject' }) }, 'Tell us what it is built with');
+  // Mostly another language: a few scripts next to it do not make it a project we can read.
+  if (unread && unread.files > fileCount) {
+    return fill(nothing,
+      h('h3', {}, `Agent Map cannot read ${unread.language} yet`),
+      h('p', {}, 'It reads JavaScript, TypeScript, Dart, Python, Go, Java, Kotlin, Swift, PHP and SQL. If a part of your app is written in one of these, add its folder. The chat below works with any project.'),
+      add, report);
+  }
+  if (!fileCount) {
+    return fill(nothing,
+      h('h3', {}, 'No code here yet'),
+      h('p', {}, 'Starting something new? Describe it in the box below, and the map fills up as Claude builds it. Is the code in another folder? Add it.'),
+      add);
+  }
   fill(nothing,
-    h('h3', {}, graph!.fileCount ? 'No screens, routes or tables found in this code' : 'No code found here that Agent Map can read'),
-    h('p', {}, 'It reads JavaScript, TypeScript, Dart, Python, Go, Java, Kotlin, Swift, PHP and SQL. Is the app in another folder?'),
-    h('button', { onclick: () => vscode.postMessage({ type: 'linkFolder' }) }, 'Add folder'));
+    h('h3', {}, 'No screens, routes or tables found'),
+    h('p', {}, `Agent Map read ${fileCount.toLocaleString()} ${fileCount === 1 ? 'file' : 'files'}. For a library, a command line tool or a script that is normal: there is nothing to draw. The chat below still works.`),
+    h('p', {}, 'If this is an app, its other part may be in another folder, or it uses a framework Agent Map does not know yet.'),
+    add, report);
 }
 
 function emptyHint(lane: Lane): HTMLElement {
@@ -416,6 +433,7 @@ function drawStatus(): void {
   const missing = count((n) => n.kind === 'missing');
   fill(status,
     problem,
+    !!graph.limit && h('span', { class: 'warn', title: 'To make room, right-click a folder you do not need in the Explorer and choose "Hide from Map"' }, `Too many files: only the first ${graph.limit.toLocaleString()} were read. Hide folders to make room`),
     h('span', {}, `${count((n) => n.lane === 'fe')} screens · ${count((n) => n.kind === 'endpoint')} routes · ${count((n) => n.lane === 'db')} tables`),
     missing > 0 && h('span', { class: 'warn' }, `${missing} ${missing === 1 ? 'call' : 'calls'} without a backend match`),
     aiLinks > 0 && h('span', { class: 'ailinks' }, `${aiLinks} AI ${aiLinks === 1 ? 'link' : 'links'} `, h('button', { onclick: () => vscode.postMessage({ type: 'clearAi' }) }, 'Remove')),
@@ -632,7 +650,7 @@ function drawImpact(i: Impact): void {
     h('h3', {}, title),
     of.kind === 'changes' && h('p', {}, `${changedFiles().length} changed files`),
     h('p', { class: 'sum' }, list.length + own.length === 0
-      ? of.kind === 'node' ? 'Nothing on the map uses this. It may be safe to change, or its users were not found.' : 'No screen or route on the map runs this code.'
+      ? `${of.kind === 'node' ? 'Nothing on the map uses this.' : 'No screen or route on the map runs this code.'} That does not mean it is safe to change: the map can miss links${g.limit ? ', and this project has more files than were read' : ''}.`
       : `${total} ${total === 1 ? 'screen' : 'screens'} may be affected. Test ${total === 1 ? 'it' : 'these'} after a change.`),
     all.length > 1 && h('button', { class: 'wide', onclick: () => { focus = { seeds: all, title: `Impact of ${title}`, only: true }; save(); render(true); } }, 'Show only what is affected'),
     part('Screens', screens),
@@ -880,7 +898,10 @@ window.addEventListener('message', (event: MessageEvent<FlowToWebview>) => {
       failed = false;
       aiLinks = msg.aiLinks;
       // Most edits change no link: then keep the drawing (and the user's hover) as it is.
-      if (before === JSON.stringify([graph.nodes, graph.edges])) drawStatus();
+      if (before === JSON.stringify([graph.nodes, graph.edges])) {
+        drawNothing(); // its text also counts files
+        drawStatus();
+      }
       else render(first);
       break;
     }

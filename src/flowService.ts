@@ -36,7 +36,9 @@ export class FlowService implements vscode.Disposable {
   constructor(
     private readonly context: vscode.ExtensionContext,
     readonly agent: AgentService,
-  ) {}
+  ) {
+    agent.otherRoots = () => this.roots().map((r) => r.dir);
+  }
 
   /** Workspace folders plus folders linked by hand, e.g. a backend in a repository of its own. */
   roots(): ScanRoot[] {

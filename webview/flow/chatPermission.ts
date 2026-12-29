@@ -47,6 +47,8 @@ function allowBody(p: Permission, send: Answer): HTMLElement[] {
     if (p.detail && p.detail !== p.command) parts.push(h('div', { class: 'c-askdetail' }, p.detail));
     if (p.command) parts.push(h('pre', { class: 'c-command', tabindex: 0 }, p.command));
   }
+  // Above the diff: it changes how the diff is to be read.
+  for (const note of p.notes ?? []) parts.push(h('div', { class: 'c-asknote' }, note));
   if (p.diff) parts.push(diffView(p.diff));
   parts.push(h('div', { class: 'c-askbuttons' },
     h('button', { type: 'button', class: 'c-primary', onclick: () => send(true) }, 'Allow'),

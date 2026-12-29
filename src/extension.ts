@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { AgentService } from './agentService';
+import { registerChatAlert } from './chat/chatAlert';
 import { ChatService } from './chat/chatService';
 import { FlowPanel } from './flowPanel';
 import { FlowService } from './flowService';
@@ -18,7 +19,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const flow = service && new FlowService(context, service);
   // Outlives the panel, which is torn down when hidden. Starts Claude Code only on the first message.
   const chat = flow && new ChatService(context.workspaceState, flow);
-  if (flow && chat) context.subscriptions.push(flow, chat);
+  if (flow && chat) context.subscriptions.push(flow, chat, registerChatAlert(chat, FlowPanel));
 
   const needFolder = () => void vscode.window.showInformationMessage('Agent Map: open a folder first.');
 

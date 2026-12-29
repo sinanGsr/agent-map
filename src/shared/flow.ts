@@ -84,6 +84,10 @@ export interface FlowGraph {
   owners: Record<string, number[]>;
   ownerIds: string[];
   fileCount: number;
+  /** Set when the project has more files than are read: how many were read. */
+  limit?: number;
+  /** The language with the most files we cannot read, e.g. "Ruby". */
+  unread?: { language: string; files: number };
 }
 
 /** A link suggested by an AI: node ids of the graph it was asked about. */
@@ -121,5 +125,7 @@ export type FlowFromWebview =
   | { type: 'connectAi' }
   | { type: 'installHooks' }
   | { type: 'refresh' }
+  /** Open the page for reporting a project the map cannot read. */
+  | { type: 'reportProject' }
   | { type: 'clearAi' }
   | ChatFromWebview;

@@ -32,6 +32,8 @@ export interface FileFacts {
   imports: string[];
   /** Local name -> import specifier it came from (JS only). */
   bindings: Record<string, string>;
+  /** Names from `import type`: they never touch data. */
+  typeOnly: string[];
   reexports: string[];
   units: Unit[];
   classes: string[];
@@ -51,7 +53,9 @@ export interface FileFacts {
     trigger?: string;
   }[];
   mounts: { prefix: string; ids: string[] }[];
-  stores: { pos: number; line: number; name: Ref; op: FlowOp; engine: string; param?: { unit: string; index: number } }[];
+  stores: { pos: number; line: number; name: Ref; op: FlowOp; engine: string; param?: { unit: string; index: number }; /** `name` is a Prisma model, whose table may be called something else. */ prisma?: boolean }[];
+  /** `User.create()`, `db.insert(users)`: what is done to something that may be an ORM model. link.ts knows the models. */
+  modelOps: { pos: number; line: number; name: string; op: FlowOp }[];
   /** Calls with a plain name as argument, `usePaged("trips")`: matched with helpers whose `stores` have a `param`. */
   named: { pos: number; line: number; callee: string; index: number; name: Ref }[];
   /** Tables declared here: migrations, ORM models. `model` is the class the code uses for it. */
@@ -59,6 +63,10 @@ export interface FileFacts {
   navs: { pos: number; line: number; target: Ref }[];
   /** Router entries: key -> component names seen in the entry. */
   navDefs: { key: Ref; components: string[]; path: boolean }[];
+  /** The file is a route of its own: TanStack's createFileRoute('/books/$id'). */
+  fileRoute?: string;
+  /** JS: has a default export, as every page of a file-based router does. */
+  hasDefault: boolean;
   /** Widget / view classes that look like a whole screen (Dart, Kotlin, Swift). */
   screenClasses: { name: string; line: number }[];
   /** Visible UI pieces, and where the file uses other components: together they make the preview of a screen. */
@@ -103,8 +111,8 @@ export function extract(src: string, lang: Lang): FileFacts {
   const c = clean(src, lang);
   const line = lineCounter(src);
   const f: FileFacts = {
-    lang, ids: identifiers(c.mask), imports: [], bindings: {}, reexports: [], units: [], classes: [], supers: [], constants: {}, calls: [],
-    routes: [], mounts: [], stores: [], named: [], tables: [], navs: [], navDefs: [], screenClasses: [], wire: [], uses: [], columns: [],
+    lang, ids: identifiers(c.mask), imports: [], bindings: {}, typeOnly: [], reexports: [], units: [], classes: [], supers: [], constants: {}, calls: [],
+    routes: [], mounts: [], stores: [], modelOps: [], named: [], tables: [], navs: [], navDefs: [], hasDefault: false, screenClasses: [], wire: [], uses: [], columns: [],
   };
   f.columns = extractColumns(c, lang);
   if (lang === 'sql') {
@@ -134,6 +142,7 @@ export function extract(src: string, lang: Lang): FileFacts {
   routes(c, f, line);
   calls(c, f, line);
   stores(c, f, line);
+  modelOps(c, f, line);
   tableParams(c, f, line);
   navigation(c, f, line);
   if (lang === 'js' || lang === 'dart' || lang === 'jvm' || lang === 'swift') {
@@ -152,6 +161,8 @@ function imports(c: Cleaned, f: FileFacts): void {
       add(m[3]);
       if (m[1] === 'export') f.reexports.push(m[3]);
       else for (const name of boundNames(m[2])) f.bindings[name] = m[3];
+      if (/^import\s+type\s/.test(m[0])) f.typeOnly.push(...boundNames(m[2]));
+      else for (const t of m[2].matchAll(/\btype\s+\w+(?:\s+as\s+\w+)?/g)) f.typeOnly.push(...boundNames(t[0]));
     }
     for (const m of matches(/(?:\b(?:const|let|var)\s+([\w$\s{},:]+?)\s*=\s*(?:await\s+)?)?\b(?:require|import)\(\s*['"]([^'"\n]+)['"]/g, c.code)) {
       add(m[2]);
@@ -330,7 +341,9 @@ function routes(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
     const open = m.index + m[0].indexOf('(', m[0].search(/\(/));
     const args = callArgs(mask, open);
     const last = args[args.length - 1];
-    add(m.index, matchBracket(mask, open), method, path, last ? identifiers(mask.slice(last.start, last.end)) : [], kind, trigger);
+    const text = last ? mask.slice(last.start, last.end) : '';
+    const bare = /^\s*(\w+)\s*$/.exec(text)?.[1]; // also a name too short for identifiers()
+    add(m.index, matchBracket(mask, open), method, path, bare ? [bare] : identifiers(text), kind, trigger);
     return args.length;
   };
   const nextUnit = (pos: number) => f.units.find((u) => u.start >= pos || (u.start <= pos && u.end > pos && u.start > pos - 200));
@@ -366,11 +379,12 @@ function routes(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
       }
     }
     // NestJS
-    const base = new RegExp(`@Controller\\(\\s*(?:\\{[^}]*path:\\s*)?${STR}?`).exec(code);
-    if (base) {
-      const prefix = base[1] ?? base[2] ?? base[3] ?? '';
+    const controllers = [...matches(new RegExp(`@Controller\\(\\s*(?:\\{[^}]*path:\\s*)?${STR}?`, 'g'), code)];
+    if (controllers.length) {
       for (const m of matches(new RegExp(`@(Get|Post|Put|Patch|Delete|All)\\(\\s*${STR}?\\s*\\)`, 'g'), code)) {
         const u = f.units.find((x) => x.start > m.index);
+        const base = controllers.filter((x) => x.index < m.index).pop(); // a file can hold several
+        const prefix = base?.[1] ?? base?.[2] ?? base?.[3] ?? '';
         add(m.index, u?.end ?? m.index, m[1] === 'All' ? 'ANY' : m[1], `${prefix}/${m[2] ?? m[3] ?? m[4] ?? ''}`, u ? [u.name] : []);
       }
     }
@@ -548,10 +562,15 @@ function stores(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
     }
   }
   if (/supabase/i.test(code)) {
-    for (const m of matches(new RegExp(`\\.from\\(\\s*${STR}\\s*\\)`, 'g'), code)) add(m.index, { text: m[1] ?? m[2] ?? m[3] }, 'Supabase');
+    for (const m of matches(new RegExp(`\\.from\\(\\s*${STR}\\s*\\)`, 'g'), code)) {
+      // supabase.storage.from('avatars') is a bucket, Buffer.from('abc') just bytes.
+      if (!/(?:\bstorage|\bBuffer|Array)\s*$/.test(code.slice(Math.max(0, m.index - 30), m.index))) add(m.index, { text: m[1] ?? m[2] ?? m[3] }, 'Supabase');
+    }
   }
   for (const m of matches(/\bprisma\w*\.(\w+)\.(\w+)\(/g, mask)) {
-    if (!m[1].startsWith('$')) add(m.index, { text: m[1][0].toUpperCase() + m[1].slice(1) }, 'Database', WRITE.test(`.${m[2]}(`) ? 'write' : 'read');
+    if (m[1].startsWith('$')) continue;
+    add(m.index, { text: m[1][0].toUpperCase() + m[1].slice(1) }, 'Database', WRITE.test(`.${m[2]}(`) ? 'write' : 'read');
+    f.stores[f.stores.length - 1].prisma = true;
   }
 
   // ORM models. Uses of the model class are found in link.ts, once all models are known.
@@ -573,6 +592,56 @@ function stores(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
   // Queries are often glued together from several strings, so WITH names count for the whole file.
   const ctes = cteNames(c.strings.map((s) => s.text).join('\n'));
   for (const s of c.strings) if (s.text.length > 12) for (const q of sqlUses(s.text, ctes)) add(s.pos + q.pos, { text: q.name }, 'SQL', q.op);
+}
+
+const MODEL_WRITE = /(?:\.|::|->)\s*(?:create|insert|update|delete|destroy|save|upsert|remove|replace|truncate|bulk|increment|decrement|restore|forceDelete|findOneAnd|findByIdAnd|findOrCreate|firstOrCreate|get_or_create)\w*\s*\(/;
+const MODEL_READ = /(?:\.|::|->)\s*(?:find(?!OneAnd|ByIdAnd|OrCreate)|get|all|filter|first|last|count|where|with|select|exists|exclude|aggregate|distinct|order|paginate|latest|scalar|one|values|annotate)\w*\s*\(/;
+
+/** Read or write, for things that may be ORM models. Which names are models is only known in link.ts. */
+function modelOps(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
+  const { mask } = c;
+  if (!/^(?:js|py|php|jvm)$/.test(f.lang)) return; // no ORM is read in the other languages
+  const add = (pos: number, name: string, op: FlowOp | undefined) => {
+    if (op) f.modelOps.push({ pos, line: line(pos), name, op });
+  };
+  const opIn = (chain: string): FlowOp | undefined => {
+    const w = MODEL_WRITE.test(chain);
+    const r = MODEL_READ.test(chain);
+    return w ? 'write' : r ? 'read' : undefined; // User.where(…).update(…) finds the rows to write them
+  };
+  // User.find(), Book.objects.filter().delete(), Book::create()
+  for (const m of matches(/\b([A-Z]\w+)\s*(?=\.|::)/g, mask)) add(m.index, m[1], opIn(chainAt(mask, m.index)));
+  // db.insert(users), session.query(Book).delete(), db.add(Book()), select(Book)
+  for (const m of matches(/\b(insert|into|update|delete|add|persist|merge|remove|from|query|select|get|\w*[jJ]oin)\(\s*(?:new\s+)?(?:\w+\.)?([A-Za-z_]\w*)\s*(?=[,()])/g, mask)) {
+    const writes = /^(insert|into|update|delete|add|persist|merge|remove)$/.test(m[1]);
+    add(m.index, m[2], writes ? 'write' : opIn(chainAt(mask, m.index)) ?? 'read');
+  }
+  // const u = new User(…); await u.save()
+  if (!/\.(?:save|add|add_all|persist|bulk_create)\(/.test(mask)) return;
+  for (const m of matches(/\b([A-Z]\w+)\(/g, mask)) {
+    const u = f.units.find((x) => x.start <= m.index && m.index < x.end) ?? f.routes.find((r) => r.pos <= m.index && m.index < r.end && r.end !== Infinity);
+    if (!u) continue;
+    if (/\.(?:save|add|add_all|persist|bulk_create)\(/.test(mask.slice(m.index, u.end))) add(m.index, m[1], 'write');
+  }
+}
+
+/** `User.find().sort()` without what is inside the brackets: a callback in there has a story of its own. */
+function chainAt(mask: string, start: number): string {
+  let out = '';
+  for (let i = start; i < mask.length && out.length < 200; i++) {
+    const ch = mask[i];
+    if (ch === '(' || ch === '[') {
+      out += '(';
+      i = matchBracket(mask, i) - 1;
+    } else if (/\s/.test(ch)) {
+      // A chain goes on over a line break only with a dot or an arrow.
+      const next = /\S/.exec(mask.slice(i, i + 200));
+      if (!next || !/^(?:\.|->|::|\?\.)/.test(mask.slice(i + next.index, i + next.index + 2))) break;
+      i += next.index - 1;
+    } else if (/[\w.:?!>-]/.test(ch)) out += ch;
+    else break;
+  }
+  return out;
 }
 
 const NAME_ARG = /^\s*(?:\w+:\s*)?(?:['"`]([\w-]{2,60})['"`]|([A-Z]\w*\.\w+))\s*$/;
@@ -648,6 +717,9 @@ function navigation(c: Cleaned, f: FileFacts, line: (p: number) => number): void
   };
 
   if (f.lang === 'js') {
+    f.hasDefault = /\bexport\s+(?:default\b|\{[^}]*\bas\s+default\b)/.test(mask);
+    const own = /\bcreate(?:Lazy)?FileRoute\(\s*['"]([^'"\n]*)['"]/.exec(code);
+    if (own && /\bcomponent\s*:/.test(mask)) f.fileRoute = own[1];
     for (const m of matches(/<(?:\w+\.)?(Screen|Route)\b/g, mask)) {
       const next = mask.slice(m.index + 5).search(/<(?:\w+\.)?(?:Screen|Route)\b/);
       const tag = code.slice(m.index, m.index + Math.min(next < 0 ? 600 : next + 5, 600));
@@ -660,8 +732,17 @@ function navigation(c: Cleaned, f: FileFacts, line: (p: number) => number): void
         def(key ? refOf(key, 1) : { text: '/' }, value, m[1] === 'Route');
       }
     }
-    for (const m of matches(new RegExp(`\\bpath:\\s*${STR}([\\s\\S]{0,160}?)\\b(?:element|component):\\s*(<?[\\w./]+)`, 'g'), code)) {
-      if (!m[4].includes('path:')) def({ text: m[1] ?? m[2] ?? m[3] }, m[5], true);
+    for (const m of matches(new RegExp(`\\bpath:\\s*${STR}(?:(?!\\bpath:)[\\s\\S]){0,160}?\\b(?:element|component):\\s*(<?[\\w./]+)`, 'g'), code)) {
+      def({ text: m[1] ?? m[2] ?? m[3] }, m[4], true);
+    }
+    // Vue: component: () => import('./About.vue'). Angular: loadComponent: () => import('./about').then((m) => m.About)
+    const lazy = `\\b(?:component|loadComponent|Component):\\s*\\(\\)\\s*=>\\s*import\\(\\s*(?:/\\*[^*]*\\*/\\s*)?['"]([^'"\\n]+)['"]\\s*\\)(?:\\s*\\.then\\(\\s*\\(?\\w+\\)?\\s*=>\\s*\\w+\\.(\\w+))?`;
+    for (const m of matches(new RegExp(`\\bpath:\\s*${STR}(?:(?!\\bpath:)[\\s\\S]){0,160}?${lazy}`, 'g'), code)) {
+      const parts = m[4].replace(/\.\w+$/, '').split('/').filter((p) => /\w/.test(p) && p !== 'index');
+      let name = m[5] ?? (parts.at(-1) ?? 'Page').replace(/(?:^|\W+)(\w)/g, (_, x: string) => x.toUpperCase());
+      while (f.bindings[name] && f.bindings[name] !== m[4]) name += '2';
+      f.bindings[name] = m[4];
+      f.navDefs.push({ key: { text: m[1] ?? m[2] ?? m[3] }, components: [name], path: true });
     }
     for (const m of matches(new RegExp(`\\b(?:navigate|navigation\\??\\.(?:navigate|push|replace)|router\\.(?:push|replace)|redirect|history\\.push)\\(\\s*${ARG}`, 'g'), code)) nav(m.index, refOf(m, 1));
     for (const m of matches(new RegExp(`\\b(?:href|to)=\\{?\\s*${ARG}`, 'g'), code)) nav(m.index, refOf(m, 1));

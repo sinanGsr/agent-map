@@ -26,7 +26,7 @@ export type AgentEvent =
       session: string;
       tool: string;
       id?: string;
-      /** Workspace-relative path, or undefined when the tool touches no file inside the workspace. */
+      /** Relative to the first folder, so ../api/x.ts in an added one. Undefined when the tool touches no file of the project. */
       path?: string;
       existed?: boolean;
       added: number;
@@ -38,7 +38,7 @@ export type AgentEvent =
  * Turn one JSONL line into an event. Returns null for blank, broken or unknown lines,
  * because a half-written line or a future format must never break the map.
  */
-export function parseEventLine(line: string, workspaceRoot: string): AgentEvent | null {
+export function parseEventLine(line: string, workspaceRoot: string, otherRoots: readonly string[] = []): AgentEvent | null {
   if (!line.trim()) return null;
   let raw: RawHookLine;
   try {
@@ -68,7 +68,7 @@ export function parseEventLine(line: string, workspaceRoot: string): AgentEvent 
         session,
         tool: raw.tool,
         id: raw.id,
-        path: typeof raw.file === 'string' ? toWorkspaceRelative(raw.file, workspaceRoot) : undefined,
+        path: typeof raw.file === 'string' ? toProjectRelative(raw.file, workspaceRoot, otherRoots) : undefined,
         existed: raw.existed,
         added: num(raw.add),
         removed: num(raw.del),
@@ -98,6 +98,26 @@ export function toWorkspaceRelative(absPath: string, workspaceRoot: string): str
     return undefined;
   }
   return file.slice(root.length + 1);
+}
+
+/**
+ * Like toWorkspaceRelative, but a file in another folder of the map counts too, as "../api/server.ts".
+ * Everything that takes a path relative to the first folder and joins the two then finds the right file.
+ */
+export function toProjectRelative(absPath: string, workspaceRoot: string, otherRoots: readonly string[]): string | undefined {
+  const own = toWorkspaceRelative(absPath, workspaceRoot);
+  if (own !== undefined) return own;
+  const from = workspaceRoot.replace(/\\/g, '/').replace(/\/+$/, '').split('/');
+  for (const root of otherRoots) {
+    const inside = toWorkspaceRelative(absPath, root);
+    if (inside === undefined) continue;
+    const to = root.replace(/\\/g, '/').replace(/\/+$/, '').split('/');
+    if (from[0].toLowerCase() !== to[0].toLowerCase()) continue; // another drive: no relative path leads there
+    let same = 1;
+    while (same < from.length && same < to.length && from[same] === to[same]) same++;
+    return [...from.slice(same).map(() => '..'), ...to.slice(same), inside].join('/');
+  }
+  return undefined;
 }
 
 /**

@@ -7,7 +7,7 @@ import { homedir } from 'node:os';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { FlowService } from '../flowService';
-import { toWorkspaceRelative } from '../model/events';
+import { toProjectRelative } from '../model/events';
 import { isExcluded } from '../model/exclude';
 import type { ChatFromWebview, ChatImage, ChatInfo, ChatItem, ChatMode, ChatStatus, ChatToWebview } from '../shared/chat';
 import { findClaude } from '../sources/claudeCli';
@@ -96,6 +96,12 @@ export class ChatService implements vscode.Disposable {
       { type: 'chatInfo', info: this.info },
       this.editor.active(),
     ];
+  }
+
+  /** For whoever shows the chat's state outside of the map. */
+  progress(): { working: boolean; waiting?: Extract<ChatItem, { kind: 'permission' }> } {
+    const waiting = this.items.find((i): i is Extract<ChatItem, { kind: 'permission' }> => i.kind === 'permission' && i.status === 'waiting');
+    return { working: this.protocol.busy, waiting };
   }
 
   handle(msg: ChatFromWebview): void {
@@ -479,7 +485,7 @@ export class ChatService implements vscode.Disposable {
   }
 
   private relative(abs: string | undefined): string | undefined {
-    return abs && toWorkspaceRelative(abs, this.flow.agent.folder.uri.fsPath);
+    return abs && toProjectRelative(abs, this.flow.agent.folder.uri.fsPath, this.flow.roots().map((r) => r.dir));
   }
 
   // --- to the webview ---

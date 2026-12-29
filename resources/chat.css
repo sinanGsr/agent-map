@@ -76,6 +76,7 @@
 /* "may I?" and questions */
 .c-ask { border: 1px solid color-mix(in srgb, var(--impact) 55%, transparent); border-radius: 8px; padding: 9px 12px 0; background: var(--vscode-editorWidget-background, var(--bg)); }
 .c-asktitle, .c-ask legend { font-weight: 600; }
+.c-asknote { padding: 5px 8px; border-left: 3px solid var(--vscode-editorWarning-foreground, #c90); background: var(--soft); line-height: 1.4; }
 .c-askdetail { font-family: var(--mono); font-size: .92em; color: var(--dim); overflow-wrap: anywhere; }
 .c-command, .c-diff { margin: 7px 0 0; max-height: 210px; overflow: auto; border: 1px solid var(--edge); border-radius: 5px; font-family: var(--mono); font-size: .9em; line-height: 1.5; background: var(--vscode-textCodeBlock-background, var(--soft)); }
 .c-command { padding: 6px 9px; white-space: pre-wrap; overflow-wrap: anywhere; }

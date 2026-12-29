@@ -2,7 +2,7 @@
   "name": "agent-map",
   "displayName": "Agent Map: Codebase Visualization",
   "description": "Your codebase as a live architecture diagram, from database to backend to screens. See what Claude Code changes and what a change may break.",
-  "version": "0.0.6",
+  "version": "0.0.7",
   "publisher": "codeDemolish",
   "author": "codeDemolish",
   "license": "MIT",

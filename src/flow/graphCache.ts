@@ -6,7 +6,7 @@ import type { FlowGraph } from '../shared/flow';
 import type { ScanRoot } from './scan';
 
 /** Raise when the shape of FlowGraph or the grouping changes: older files are then ignored. */
-const FORMAT = 2;
+const FORMAT = 3;
 
 /** A saved graph only counts for the same folders with the same hidden paths. */
 export const graphKey = (roots: ScanRoot[], hidden: string[]) => JSON.stringify([FORMAT, roots.map((r) => [r.key, r.dir]), hidden]);

@@ -246,3 +246,27 @@ describe('chatArgs', () => {
     expect(chatArgs({ dirs: ['/a'], mode: 'ask', resume: 's1' }).slice(-4)).toEqual(['--permission-mode', 'default', '--resume', 's1']);
   });
 });
+
+describe('the permission card says what the change alone would hide', () => {
+  const notes = (tool: string, input: object, files: Record<string, string> = {}) => {
+    const t = setup(files);
+    return items(t.feed(ask('r', tool, input))).map((i) => (i.kind === 'permission' ? i.notes : null))[0];
+  };
+
+  it('every place of a text, a file it cannot show, notebook cells and special commands', () => {
+    const edit = { file_path: '/ws/a.ts', old_string: 'x', new_string: 'y' };
+    expect(notes('Edit', edit, { '/ws/a.ts': 'x x x' })).toBeUndefined();
+    expect(notes('Edit', { ...edit, replace_all: true }, { '/ws/a.ts': 'x x x' })?.[0]).toContain(': 3.');
+    expect(notes('MultiEdit', { file_path: '/ws/a.ts', edits: [{ old_string: 'a', replace_all: true }, { old_string: 'b' }] })?.[0]).toContain('1 of these 2');
+    expect(notes('Write', { file_path: '/ws/new.ts', content: 'x' })).toBeUndefined();
+    expect(notes('Write', { file_path: '/ws/big.ts', content: 'x' }, { '/ws/big.ts': undefined as unknown as string })?.[0]).toContain('already exists');
+    expect(notes('NotebookEdit', { notebook_path: '/ws/n.ipynb', cell_id: 'c1', edit_mode: 'delete' })?.[0]).toContain('Deletes the notebook cell "c1"');
+    expect(notes('Bash', { command: 'ls' })).toBeUndefined();
+    expect(notes('Bash', { command: 'ls', dangerouslyDisableSandbox: true })?.[0]).toContain('sandbox');
+  });
+
+  it('shows all of a tool it does not know, not only its command', () => {
+    const [item] = items(setup().feed(ask('r', 'mcp__x__run', { command: 'ls', host: 'prod' })));
+    expect(item).toMatchObject({ command: expect.stringContaining('prod') });
+  });
+});

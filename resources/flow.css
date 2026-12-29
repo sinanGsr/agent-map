@@ -230,6 +230,7 @@ body.vscode-light .card[data-badge]::after { color: #fff; }
 #nothing { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 24px; text-align: center; cursor: default; }
 #nothing h3 { margin: 0; font-size: 15px; } #nothing p { margin: 0 0 8px; max-width: 460px; line-height: 1.5; color: var(--dim); }
 #nothing button { padding: 5px 14px; border-radius: 5px; background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+#nothing button.text { background: none; color: var(--vscode-textLink-foreground); }
 
 /* status */
 #status { grid-column: 1 / -1; display: flex; align-items: center; gap: 14px; padding: 5px 12px; border-top: 1px solid var(--line); color: var(--dim); white-space: nowrap; overflow: hidden; }

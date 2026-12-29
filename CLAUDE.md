@@ -38,6 +38,7 @@ Helps a developer who uses Claude Code stay in control of their codebase. Git sh
 
 ### Chat and the "AI agent" cursor (on the flow map)
 - `src/shared/chat.ts`: the contract. `src/chat/`: `protocol.ts` and `toolFacts.ts` (pure: Claude Code's stream-json lines → chat items and cursor steps), `session.ts` (the process), `chatService.ts` (conversation, confirmation, stop, idle end; outlives the webview)
+- `chatAlert.ts`: status bar entry and message while the map is hidden (the webview is gone then, so it cannot tell)
 - Also in `src/chat/`: `info.ts` (models and commands, asked from the CLI, never a fixed list), `history.ts` (earlier chats, read from `~/.claude/projects`), `mentions.ts`, `editorLink.ts` (open file, attachments)
 - `webview/flow/chat*.ts`, `markdown.ts`: the chat UI, styles in `resources/chat.css`
 - `chatDrop.ts`: VS Code and Cursor pass a drag to a webview only while Shift is held; we can only show a reminder.
@@ -50,6 +51,8 @@ Helps a developer who uses Claude Code stay in control of their codebase. Git sh
 ## Core design: the flow map
 - Three bands, top to bottom: database (cylinders), backend (routes, jobs), frontend (screens). Arrows point the way data moves: read = down, write = up.
 - Links are traced function by function, not file by file. Otherwise one shared `api.ts` would connect every screen to every route.
+- ORM models count only where the file can see the model (`modelIn` in `link.ts`): a name alone is no evidence. `test/flowAccuracy.test.ts` has every arrow that was once wrong: add to it before fixing one.
+- Paths in change sets are relative to the first folder; a file of another folder is `../api/x.ts` (`toProjectRelative`).
 - Regex-based on purpose (small, all languages alike). A wrong arrow is worse than a missing one: on a tie between routes, draw nothing. Calls without a route stay visible as dashed "not found" nodes.
 - Zoomed out, only the main lines are drawn (box to box, the strongest per box: `mainLines`); zooming in, hovering or "All lines" shows the rest. "Reset view" (R) restores the first view.
 - Screens are drawn as a phone or browser with the real titles, fields and buttons from the code (`wire.ts` per file, unfolded through components in `link.ts`, drawn by `webview/flow/preview.ts`). Tables list their columns (`columns.ts`).

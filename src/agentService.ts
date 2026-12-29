@@ -30,6 +30,9 @@ export class AgentService implements vscode.Disposable {
   private readonly userSaves = new Map<string, number>();
   private readonly disposables: vscode.Disposable[] = [];
 
+  /** The other folders of the map (workspace or added by hand). Claude's work there belongs to the trail as well. */
+  otherRoots: () => string[] = () => [];
+
   private readonly setsChanged = new vscode.EventEmitter<void>();
   /** Change sets or the selection changed. */
   readonly onDidChangeSets = this.setsChanged.event;
@@ -115,9 +118,10 @@ export class AgentService implements vscode.Disposable {
 
   private onLines(lines: string[]): void {
     const root = this.folder.uri.fsPath;
+    const others = this.otherRoots();
     let changed = false;
     for (const line of lines) {
-      const event = parseEventLine(line, root);
+      const event = parseEventLine(line, root, others);
       if (event && this.store.apply(event)) changed = true;
     }
     if (changed) this.setsChanged.fire();

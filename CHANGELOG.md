@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.7
+- Fewer wrong arrows: screens no longer link to a table just because a name is the same, saves through an ORM are drawn as writes, and a regex in the code no longer shifts arrows to another route
+- Prisma tables renamed with `@@map` are drawn once, not twice
+- More projects show up: React, Vue and React Native apps without a router, Expo Router, Remix, TanStack Router, and lazy routes in Vue and Angular
+- When Claude needs your OK while the map is hidden, you get a message, and the status bar shows that Claude is working or waiting
+- The Allow card says when an edit replaces every place of a text, when an existing file is overwritten that it cannot show, and when a command runs outside the sandbox
+- Claude's work in added folders now shows in the replay, the prompt list and "What may Claude's changes break?"
+- The map says when a project has too many files to read them all, and hiding folders makes room
+- An empty map explains why it is empty
+
 ## 0.0.6
 - Clearer chat box: add and commands on the left; mode, model, effort and send on the right
 - Drop pictures, or files from the editor's file list, anywhere on the map while holding Shift

@@ -116,6 +116,19 @@ describe('ChatService', () => {
     expect(t.events).toEqual([]);
   });
 
+  it('records work in an added folder too, and tells who is waiting', async () => {
+    const t = setup();
+    await t.send('x');
+    fake.sessions[0].feed(init,
+      { type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Edit', input: { file_path: '/api/b.ts', old_string: 'a', new_string: 'b' } }] } },
+      { type: 'control_request', request_id: 'r', request: { subtype: 'can_use_tool', tool_name: 'Edit', input: { file_path: '/api/b.ts' }, tool_use_id: 't1' } });
+    expect(t.chat.progress()).toMatchObject({ working: true, waiting: { id: 'ask-r' } });
+    t.chat.handle({ type: 'chatAnswer', id: 'ask-r', allow: true });
+    fake.sessions[0].feed({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1' }] } }, result);
+    expect(t.events.find((e) => e.phase === 'post')).toMatchObject({ path: '../api/b.ts' });
+    expect(t.chat.progress()).toEqual({ working: false, waiting: undefined });
+  });
+
   it('kills a turn that does not stop, and continues the conversation afterwards', async () => {
     const t = setup();
     await t.send('x');

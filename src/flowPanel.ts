@@ -8,9 +8,16 @@ import { hooksIn } from './sources/hooks/installHooks';
 import { connectWithAi, linkFolder } from './views/flowCommands';
 
 const ACTIVITY_DEBOUNCE_MS = 150;
+const NEW_ISSUE = 'https://github.com/sinanGsr/agent-map/issues/new?title=Empty%20map%3A%20(framework%20or%20language)';
 
 export class FlowPanel {
   private static current: FlowPanel | undefined;
+
+  private static readonly visibleChanged = new vscode.EventEmitter<void>();
+  static readonly onDidChangeVisible = FlowPanel.visibleChanged.event;
+  static visible(): boolean {
+    return !!FlowPanel.current?.panel.visible;
+  }
 
   private readonly disposables: vscode.Disposable[] = [];
   private ready = false;
@@ -65,6 +72,7 @@ export class FlowPanel {
       panel.webview.onDidReceiveMessage((msg: FlowFromWebview) => this.onMessage(msg)),
       panel.onDidChangeViewState(() => {
         if (!panel.visible) this.ready = false; // it says 'ready' again when shown
+        FlowPanel.visibleChanged.fire();
       }),
       chat.onDidPost((msg) => this.post(msg)),
       service.onDidChange(() => this.markStale()),
@@ -107,6 +115,9 @@ export class FlowPanel {
         break;
       case 'connectAi':
         void connectWithAi(this.service, (text) => this.post({ type: 'busy', text }));
+        break;
+      case 'reportProject':
+        void vscode.env.openExternal(vscode.Uri.parse(NEW_ISSUE)); // nothing about the project goes along
         break;
       case 'clearAi':
         void this.service.setAiLinks([]);
@@ -184,6 +195,7 @@ export class FlowPanel {
     if (this.timer) clearTimeout(this.timer);
     this.disposables.forEach((d) => d.dispose());
     this.service.release();
+    FlowPanel.visibleChanged.fire();
   }
 }
 

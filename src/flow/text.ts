@@ -65,11 +65,49 @@ export function clean(src: string, lang: Lang): Cleaned {
         maskDone = stop;
       }
       i = end + quote.length;
+    } else if (lang === 'js' && c === Ch.Slash && regexCanStart(src, i)) {
+      // /[('"]/g: brackets and quotes in a regex would throw off everything after it. Only the slashes stay.
+      const end = regexEnd(src, i);
+      if (end < 0) i++;
+      else {
+        const blank = ' '.repeat(end - i - 1);
+        code.push(src.slice(codeDone, i + 1), blank);
+        mask.push(src.slice(maskDone, i + 1), blank);
+        codeDone = maskDone = end;
+        i = end + 1;
+      }
     } else i++;
   }
   code.push(src.slice(codeDone));
   mask.push(src.slice(maskDone));
   return { code: code.join(''), mask: mask.join(''), strings };
+}
+
+/** A slash after a value divides; after an operator or a keyword it starts a regex. `</b>` and `/>` are JSX. */
+function regexCanStart(src: string, at: number): boolean {
+  let i = at - 1;
+  while (i >= 0 && (src[i] === ' ' || src[i] === '\t' || src[i] === '\n' || src[i] === '\r')) i--;
+  if (i < 0) return true;
+  const prev = src[i];
+  if (src[at + 1] === ' ' && !'(,='.includes(prev)) return false; // "per: / month" in JSX text
+  if (prev === '{') return !/[a-z]/.test(src[at + 1] ?? ''); // Svelte: {/if}
+  if (prev === '>') return src[i - 1] === '=';
+  if ('(,=:[!&|?;+*%~^'.includes(prev)) return true;
+  if (!isWord(src.charCodeAt(i))) return false;
+  return /(?:^|[^\w$.])(?:return|typeof|case|in|of|delete|void|throw|await|yield)$/.test(src.slice(Math.max(0, i - 10), i + 1));
+}
+
+/** Position of the slash that ends the regex, or -1 if this is no regex after all. */
+function regexEnd(src: string, start: number): number {
+  let inClass = false;
+  for (let i = start + 1; i < src.length && src[i] !== '\n'; i++) {
+    const c = src[i];
+    if (c === '\\') i++;
+    else if (c === '[') inClass = true;
+    else if (c === ']') inClass = false;
+    else if (c === '/' && !inClass) return i > start + 1 && /^[dgimsuvy]*(?![\w$])/.test(src.slice(i + 1, i + 10)) ? i : -1;
+  }
+  return -1;
 }
 
 function stringEnd(src: string, start: number, quote: string, lang: Lang): number {

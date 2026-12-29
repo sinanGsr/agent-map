@@ -17,6 +17,11 @@ const MAX_FILES = 12_000;
 const MAX_BYTES = 600_000;
 /** Files read at the same time. More gains nothing and costs memory. */
 const AT_ONCE = 32;
+/** Languages we cannot read, to say so instead of "nothing found". */
+const UNREAD: Record<string, string> = {
+  rb: 'Ruby', cs: 'C#', vb: 'Visual Basic', fs: 'F#', rs: 'Rust', astro: 'Astro', ex: 'Elixir', exs: 'Elixir', erl: 'Erlang', scala: 'Scala', clj: 'Clojure',
+  c: 'C or C++', cc: 'C or C++', cpp: 'C or C++', hpp: 'C or C++', m: 'Objective-C', lua: 'Lua', r: 'R', jl: 'Julia', hs: 'Haskell', zig: 'Zig', html: 'plain HTML',
+};
 const MANIFEST = /^(package\.json|pubspec\.yaml|go\.mod|requirements\.txt|pyproject\.toml|composer\.json)$/;
 /** Tests and generated code show links that do not exist in the running app. */
 const SKIP = /(\.(test|spec|stories|d|g|freezed|gr|config|mocks?|min)\.\w+$)|_test\.(go|dart|py)$|(^|\/)(tests?|__tests__|__mocks__|integration_test|testing|e2e|mocks|fixtures|vendor|rollback|venv|\.venv|site-packages|Pods|\.[\w-]+)\//;
@@ -34,9 +39,12 @@ export class FlowScanner {
     const files = new Map<string, FileFacts>();
     const manifests = new Map<string, string>();
     const next: typeof this.cache = new Map();
+    const unread = new Map<string, number>();
+    let limit = 0;
 
     for (const root of roots) {
-      const paths = (await walk(root.dir)).filter((rel) => !isHidden(`${root.key}/${rel}`, hidden));
+      const { paths, cut } = await walk(root.dir, (rel) => isHidden(`${root.key}/${rel}`, hidden), unread);
+      if (cut) limit += paths.length;
       const read = await mapLimit(paths, AT_ONCE, (rel) => this.read(`${root.key}/${rel}`, path.join(root.dir, rel)));
       // Filled in listing order, whatever finished first: the same code must always give the same graph.
       paths.forEach((rel, i) => {
@@ -51,6 +59,9 @@ export class FlowScanner {
     this.cache = next;
     const graph = buildGraph({ files, manifests });
     graph.roots = roots.map((r): FlowRoot => ({ key: r.key, stack: stackOf(r.key, manifests) }));
+    if (limit) graph.limit = limit;
+    const [most] = [...unread].sort((a, b) => b[1] - a[1]);
+    if (most) graph.unread = { language: most[0], files: most[1] };
     return graph;
   }
 
@@ -87,7 +98,8 @@ export async function mapLimit<T, R>(items: T[], limit: number, run: (item: T) =
   return out;
 }
 
-async function walk(root: string): Promise<string[]> {
+/** `cut`: there was more than MAX_FILES. Hidden folders are not even entered, so hiding some makes room. */
+async function walk(root: string, skip: (rel: string) => boolean, unread: Map<string, number>): Promise<{ paths: string[]; cut: boolean }> {
   const out: string[] = [];
   // Level by level. All folders of a level are listed at once, then handled in order.
   let level = [''];
@@ -95,32 +107,34 @@ async function walk(root: string): Promise<string[]> {
     const listed = await mapLimit(level, AT_ONCE, (dir) => fs.readdir(path.join(root, dir), { withFileTypes: true }).catch(() => []));
     const deeper: string[] = [];
     for (const [i, entries] of listed.entries()) {
-      if (out.length >= MAX_FILES) break;
-      collect(level[i], entries, out, deeper);
+      if (out.length >= MAX_FILES) return { paths: out, cut: true };
+      collect(level[i], entries, out, deeper, skip, unread);
     }
     level = deeper;
   }
-  return out;
+  return { paths: out, cut: level.length > 0 };
 }
 
-function collect(dir: string, entries: Dirent[], out: string[], deeper: string[]): void {
+function collect(dir: string, entries: Dirent[], out: string[], deeper: string[], skip: (rel: string) => boolean, unread: Map<string, number>): void {
   // Flutter and React Native keep generated native projects next to the real app.
   const wrapped = entries.some((e) => e.name === 'pubspec.yaml' || e.name === 'package.json');
   for (const e of entries) {
     if (wrapped && e.isDirectory() && /^(android|ios|macos|windows|linux)$/.test(e.name)) continue;
     const rel = dir ? `${dir}/${e.name}` : e.name;
+    if (skip(rel)) continue;
     if (e.isDirectory()) {
       if (!isExcluded(rel) && !SKIP.test(rel + '/')) deeper.push(rel);
     } else if (e.isFile()) {
       const ext = e.name.slice(e.name.lastIndexOf('.') + 1);
       if (MANIFEST.test(e.name) || (LANG_BY_EXT[ext] && !SKIP.test(rel))) out.push(rel);
+      else if (UNREAD[ext] && !isExcluded(rel)) unread.set(UNREAD[ext], (unread.get(UNREAD[ext]) ?? 0) + 1);
     }
   }
 }
 
 const STACKS: [RegExp, string][] = [
   [/"next"\s*:/, 'Next.js'], [/"react-native"\s*:/, 'React Native'], [/"nuxt"\s*:/, 'Nuxt'], [/"@sveltejs\/kit"\s*:/, 'SvelteKit'],
-  [/"vue"\s*:/, 'Vue'], [/"@angular\/core"\s*:/, 'Angular'], [/"react"\s*:/, 'React'],
+  [/"@(?:remix-run|react-router)\/dev"\s*:/, 'Remix'], [/"vue"\s*:/, 'Vue'], [/"@angular\/core"\s*:/, 'Angular'], [/"react"\s*:/, 'React'],
   [/"@nestjs\/core"\s*:/, 'NestJS'], [/"firebase-functions"\s*:/, 'Firebase Functions'], [/"fastify"\s*:/, 'Fastify'], [/"express"\s*:/, 'Express'],
   [/^flutter:|sdk:\s*flutter/m, 'Flutter'], [/^module\s/m, 'Go'],
   [/\bfastapi\b/i, 'FastAPI'], [/\bdjango\b/i, 'Django'], [/\bflask\b/i, 'Flask'], [/laravel\/framework/, 'Laravel'],

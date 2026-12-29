@@ -143,19 +143,56 @@ export function resultFacts(tool: string, input: Json, result: unknown): { added
   return { added, removed, ...(line ? { line } : {}), ...(created === undefined ? {} : { created }) };
 }
 
-/** What the user must see before allowing a tool. */
-export function reviewOf(tool: string, input: Json, abs: string | undefined, env: ToolEnv): { diff?: { before: string; after: string }; command?: string } {
+/** What the user must see before allowing a tool. `notes`: what the diff or the command does not show by itself. */
+export function reviewOf(tool: string, input: Json, abs: string | undefined, env: ToolEnv): { diff?: { before: string; after: string }; command?: string; notes?: string[] } {
   const change = changeOf(tool, input);
+  const notes = notesOf(tool, input, abs, env);
+  const extra = notes.length ? { notes } : {};
   if (change) {
     // Overwriting a file: show what gets lost.
     const before = tool === 'Write' && abs ? (env.read(abs) ?? '') : change.before;
-    return { diff: { before: clipVisibly(before), after: clipVisibly(change.after) } };
+    return { diff: { before: clipVisibly(before), after: clipVisibly(change.after) }, ...extra };
   }
-  const text = str(input.command) ?? (tool === 'ExitPlanMode' ? str(input.plan) : undefined);
-  if (text) return { command: clipVisibly(text) };
+  // Only for these is one field the whole story. Another tool may have more next to its "command".
+  const text = tool === 'Bash' ? str(input.command) : tool === 'ExitPlanMode' ? str(input.plan) : undefined;
+  if (text) return { command: clipVisibly(text), ...extra };
   // Reading and searching is fully described by the detail line. Anything else, e.g. an MCP tool: all of it.
   if (actionOf(tool, true) !== 'run' || !Object.keys(input).length) return {};
   return { command: clipVisibly(JSON.stringify(input, null, 2)) };
+}
+
+function notesOf(tool: string, input: Json, abs: string | undefined, env: ToolEnv): string[] {
+  switch (tool) {
+    case 'Edit': {
+      if (input.replace_all !== true) return [];
+      const old = str(input.old_string);
+      const n = old && abs ? (env.read(abs)?.split(old).length ?? 1) - 1 : 0;
+      return [n > 0 ? `Replaces every place with this text in the file: ${n}.` : 'Replaces every place with this text in the file.'];
+    }
+    case 'MultiEdit': {
+      const edits = objects(input.edits);
+      const all = edits.filter((e) => e.replace_all === true).length;
+      return all ? [`${all} of these ${edits.length} edits replace every place with their text in the file.`] : [];
+    }
+    case 'Write':
+      return abs && env.exists(abs) && env.read(abs) === undefined
+        ? ['This file already exists and will be replaced. Its present content is not shown, because it is too large or cannot be read.']
+        : [];
+    case 'NotebookEdit': {
+      const mode = str(input.edit_mode) ?? 'replace';
+      const cell = str(input.cell_id);
+      const name = cell ? `the notebook cell "${cell}"` : 'a notebook cell';
+      if (mode === 'insert') return [];
+      return [mode === 'delete' ? `Deletes ${name}. Its content is not shown here.` : `Replaces ${name}. Its present content is not shown here.`];
+    }
+    case 'Bash':
+      return [
+        ...(input.dangerouslyDisableSandbox === true ? ["Runs outside Claude Code's sandbox."] : []),
+        ...(input.run_in_background === true ? ['Keeps running in the background.'] : []),
+      ];
+    default:
+      return [];
+  }
 }
 
 function clipVisibly(text: string): string {
