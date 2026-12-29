@@ -1,0 +1,97 @@
+# Publishes a version to GitHub Releases, the VS Code Marketplace and Open VSX (used by Cursor).
+# Starts when a tag like v0.0.6 is pushed. No passwords are stored: both stores trust this workflow file
+# by its name, so renaming it breaks publishing until their settings are changed as well.
+name: Publish
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to publish, e.g. v0.0.5'
+        required: true
+      publish:
+        description: 'Publish it. Off: only test and build'
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: publish
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: The tag must be the version in package.json
+        run: test "$TAG" = "v$(node -p "require('./package.json').version")"
+      - run: npm ci
+      - run: npm test
+      - run: npm run package
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vsix
+          path: '*.vsix'
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' || inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: vsix
+      - name: Create the GitHub release, unless there is one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release view "$TAG" || gh release create "$TAG" ./*.vsix --verify-tag --title "Agent Map ${TAG#v}" --generate-notes
+
+  # The jobs below can publish in your name, so they run nothing from the project itself.
+  marketplace:
+    needs: build
+    if: github.event_name == 'push' || inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: vsix
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: npx --yes @vscode/vsce@4.1.1 publish --oidc --skip-duplicate --packagePath ./*.vsix
+
+  # Off until the repository variable OPEN_VSX is "true": the account and namespace must exist first.
+  open-vsx:
+    needs: build
+    if: vars.OPEN_VSX == 'true' && (github.event_name == 'push' || inputs.publish)
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: vsix
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: npx --yes ovsx@1.5.0 publish --trusted-publishing --skip-duplicate ./*.vsix

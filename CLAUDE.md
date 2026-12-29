@@ -13,6 +13,7 @@ Helps a developer who uses Claude Code stay in control of their codebase. Git sh
 - `npm run watch`: rebuild on save
 - `npm run typecheck`: tsc for the extension (`tsconfig.json`) and the webview (`webview/tsconfig.json`)
 - `npm test`: vitest unit tests in `test/`
+- Release: raise `version` in `package.json`, add it to `CHANGELOG.md`, commit, then `git tag v0.0.6 && git push origin main v0.0.6`. `.github/workflows/publish.yml` tests, builds and publishes it (the stores trust that file name: do not rename it)
 - Run in VS Code: press **F5** ("Run Agent Map"), then in the new window run **Agent Map: Open** from the Command Palette.
 
 ## Layout
