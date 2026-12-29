@@ -61,7 +61,15 @@ export class EditorLink implements vscode.Disposable {
   /** The "+" button: images become part of the message, other files are mentioned. */
   async attach(): Promise<void> {
     const uris = await vscode.window.showOpenDialog({ canSelectMany: true, defaultUri: this.flow.agent.folder.uri, openLabel: 'Attach' });
-    for (const uri of uris ?? []) {
+    await this.add(uris ?? []);
+  }
+
+  async dropped(uris: string[]): Promise<void> {
+    await this.add(uris.map((u) => vscode.Uri.parse(u)).filter((u) => u.scheme === 'file'));
+  }
+
+  private async add(uris: vscode.Uri[]): Promise<void> {
+    for (const uri of uris) {
       const type = IMAGE_TYPES[path.extname(uri.fsPath).slice(1).toLowerCase()];
       if (!type) this.post({ type: 'chatInsert', text: mention(this.short(uri.fsPath)) });
       else if ((await stat(uri.fsPath)).size > IMAGE_MAX_BYTES) void vscode.window.showWarningMessage(`Agent Map: ${path.basename(uri.fsPath)} is too large. Images can have up to 3.5 MB.`);

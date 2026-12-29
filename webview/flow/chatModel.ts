@@ -22,7 +22,7 @@ export function modelInUse(info: ChatInfo | null, s: ChatStatus): ChatModel | un
   return same.find((m) => m.value !== 'default') ?? same[0];
 }
 
-export const modelLabel = (info: ChatInfo | null, s: ChatStatus) => modelInUse(info, s)?.name ?? (s.model || s.applied?.model || 'Model');
+export const modelLabel = (info: ChatInfo | null, s: ChatStatus) => modelInUse(info, s)?.name ?? (s.model || s.applied?.model || 'Choose model');
 
 /** Empty when the model has no effort levels, or nothing is known yet. */
 export function effortLabel(info: ChatInfo | null, s: ChatStatus): string {

@@ -5,61 +5,117 @@ See how your code connects, and what Claude Code changes in it. Agent Map is a f
 ![Codebase architecture diagram of a bookshop app in Agent Map: tables, routes and screens, with the checkout screen marked as edited](docs/map.png)
 
 - **Understand a project** without reading all of it: click a screen to see its routes and tables.
-- **Follow Claude Code** as it works: the cards it reads and edits light up, and you can replay each prompt.
+- **Ask Claude Code for changes** in the chat under the map, and watch an "AI agent" cursor show where it works.
+- **Follow and replay** what Claude read and changed, prompt by prompt.
 - **Check before you ship:** impact analysis shows which screens a change may affect.
 
 It runs on your computer: no account, no server, no telemetry.
 
 > Early version. It reads code by patterns, so some links can be missing. [Report a problem](https://github.com/sinanGsr/agent-map/issues).
 
+## Contents
+[Install](#install) · [First steps](#first-steps) · [Chat with Claude](#chat-with-claude-under-the-map) · [Read the map](#read-the-map) · [What breaks?](#impact-analysis-what-breaks-if-i-change-this) · [Replay](#replay-what-claude-code-did) · [Other Claude sessions](#see-claude-sessions-from-other-windows) · [Problems](#if-something-does-not-work)
+
 ## Install
-You need VS Code 1.90 or newer, or Cursor.
+**You need:** VS Code 1.90 or newer, or Cursor. For the chat also [Claude Code](https://claude.com/claude-code), installed and signed in. The map works without it.
 
-If you are reading this in the Extensions view, click **Install**. Otherwise:
+**VS Code**
+1. Click the **Extensions** icon in the left bar.
+2. Search for **Agent Map** by **codeDemolish** and click **Install**. Or open it in the [Marketplace](https://marketplace.visualstudio.com/items?itemName=codeDemolish.agent-map).
 
+**Cursor**
 1. Download the `.vsix` file from the [latest release](https://github.com/sinanGsr/agent-map/releases/latest).
-2. In VS Code or Cursor, open the Command Palette (Cmd+Shift+P, or Ctrl+Shift+P on Windows and Linux) and run **Extensions: Install from VSIX…**. Pick the file.
-3. Open your project and run **Agent Map: Open Map** from the Command Palette, or click the Agent Map icon in the sidebar.
+2. Press **Cmd+Shift+P** (Windows and Linux: **Ctrl+Shift+P**), type `Install from VSIX` and press Enter.
+3. Pick the file you downloaded.
+4. Press **Cmd+Shift+P** again and run **Developer: Reload Window**.
 
-To update, install the newer `.vsix` the same way, then run **Developer: Reload Window**. To remove it, first run **Agent Map: Turn Off Recording of Claude (Remove Hooks)** in each project where you turned it on, then uninstall it in the Extensions view.
+To update with a `.vsix`, do the same with the newer file.
 
-## See what Claude Code does in other windows (optional)
-This needs [Claude Code](https://claude.com/claude-code), and Node.js available as `node` in your terminal.
+## First steps
+1. Open your project folder: **File > Open Folder…**
+2. The map opens by itself. If not, click the **Agent Map** icon in the left bar, then **Open Map**.
+3. Click any screen, route or table. Everything connected to it lights up.
+4. Is your backend in another folder? Click **Add folder** at the top right and pick it.
+5. Type what you want changed in the box at the bottom and press **Enter**.
 
-1. Click **Turn on recording** at the bottom left of the map.
-2. Review the change to your Claude settings and confirm it.
-3. Start a **new** Claude Code session in that folder and send a prompt.
-
-The map opens by itself when you open a project. To turn that off, uncheck **Agent Map: Open On Startup** in the settings.
+You do not want the map to open by itself? Uncheck **Agent Map: Open On Startup** in the settings.
 
 ## Chat with Claude under the map
-Type what you want changed in the box below the map and press **Enter**. Agent Map passes your text to the Claude Code installed on your computer, and an **AI agent** cursor shows on the map where it is reading and editing, down to the button or field when that is clear from the code.
+You type, *your own* Claude Code does the work, and the map shows where.
 
-- Claude Code does the work, with your account, settings and permissions. The first time, you confirm the folders it may work in, including the ones you added.
-- When Claude needs your OK, the chat shows the change with **Allow** and **Deny**. You can also pick a mode: ask before edits, edit automatically, plan first, or auto.
-- Below the text you choose the **model** and **effort**. The lists come from your own Claude Code.
-- Type **/** for commands and **@** to mention a file. The paperclip attaches images and files; you can also paste an image. The button with a file name mentions the file or lines you have open.
-- The clock opens earlier chats of this project. The ring shows how full the conversation is; **/compact** makes room.
-- The cursor and popups are made on your computer from what Claude Code reports. They use no extra tokens.
-- **Following AI agent** (bottom right) turns the moving map on and off.
+![The chat under the map: Claude asks before it adds a button to the bookings screen, and the cursor on the map says "Needs your OK"](docs/chat.png)
 
-This works without turning on recording. For Claude sessions you run elsewhere, turn on recording: the cursor then points at the card, not at the button.
+1. Click into the box at the bottom and write what you want, for example: *Add a cancel button to the bookings screen*.
+2. Press **Enter**. The first time, a window names the folders Claude Code may work in. Click **Start Claude Code**.
+3. Watch the **AI agent** cursor. It moves to the screen, route or table Claude is working on, down to the button or field when that is clear from the code.
+4. When the cursor turns yellow and says **Needs your OK**, look at the change in the chat and click **Allow** or **Deny**.
+5. When it says **Done**, the screen on the map already shows the change.
 
-## Using the map
-- Run **Agent Map: Open Map** (or click the Agent Map icon in the sidebar). **?** at the bottom right lists all shortcuts. Click a card to light up its whole path, from table to screen, and to see where in the code each link comes from.
-- Click a box title (or a folded box) to see only that part, e.g. "Auth". **Esc** goes back. **/** searches, **F** fits the map.
+![The AI agent cursor on the new "Cancel booking" button](docs/cursor.png)
+
+### The buttons of the chat box
+![Choosing a model](docs/model.png)
+
+| Button | What it does |
+|---|---|
+| **+** | Add images or files, mention a file, or go on in a terminal |
+| **/** | List the commands of your Claude Code. You can also type `/` at the start |
+| **File name** | Adds the file or the lines you have open in the editor |
+| **My permissions** | How careful Claude is: ask before edits, edit automatically, plan first, or auto. "My permissions" uses your Claude Code settings |
+| **Model name**, e.g. Opus 5.5 | Choose another model |
+| **Effort**, e.g. Medium | Higher thinks longer and uses more of your plan |
+| **Violet arrow** | Send. While Claude works, the square next to it stops it (or press **Esc**) |
+| **Clock** (top right of the chat) | Open an earlier chat of this project |
+| **+** (top right of the chat) | Start a new chat |
+| **Arrow down** (top right of the chat) | Hide or show the conversation |
+| **Ring with %** | How full the conversation is. `/compact` makes room |
+
+### Add pictures and files
+- **Paste:** copy a picture and press **Cmd+V** (or **Ctrl+V**) in the box.
+- **Drag and drop:** hold **Shift** while you drag a picture from your computer, or any file from the editor's file list, and drop it anywhere on the map. Without Shift, the editor opens the file instead: that is a rule of VS Code and Cursor.
+- **Pick:** click **+**, then **Attach image or file…**
+- **Mention:** type `@` and a few letters of the file name.
+
+Drag the top edge of the chat to make it higher. **Following AI agent** (bottom right of the map) turns the moving map on and off.
+
+**Does this cost extra tokens?** Your messages use your Claude plan as always. The cursor, the popups and the menus are made on your computer and use none.
+
+## Read the map
+- **Top to bottom:** database, backend, screens. Arrows point the way data moves: down is read, up is written.
+- **Colors:** blue was read, orange edited, green created by Claude.
+- **Dashed cards** are calls the frontend makes for which no backend code was found.
 - Screens show their real titles, fields and buttons, and tables their columns, as far as the code spells them out.
-- Zoomed out, only the main lines are drawn. Zoom in, hover a card or click **All arrows** for the rest. **Reset view** (or **R**) goes back to the start.
-- Arrows point the way data moves: down is read, up is written.
-- Dashed routes are calls the frontend makes for which no backend code was found.
+
+| To do this | Do that |
+|---|---|
+| See what a card is connected to | Click it. The panel on the right links to the code |
+| See only one flow | Double-click the card, or click a box title such as "Auth" |
+| Go back | **Esc**, or **All** at the top left |
+| Find something | **/**, then type |
+| Move and zoom | Drag or scroll; pinch, or **+** and **−** |
+| Fit the map, or start over | **F**, or **Reset view** (**R**) |
+| See every line | **All arrows** at the top. Zoomed out, only the main ones are drawn |
+| See all shortcuts | **?** at the bottom right |
 
 ## Impact analysis: what breaks if I change this?
-- Click any card, then **What breaks if I change this?**. Or right-click a file in the Explorer or editor: **What Breaks If I Change This File?**
-- After Claude has worked, **What may Claude's changes break?** (bottom bar) does the same for all files it changed.
-- Affected screens and routes turn amber and are listed with the line of code that connects them. It says "may be affected": it follows links in the code, it does not run anything, and it cannot follow links the map missed.
+1. Click a card, then **What breaks if I change this?** Or right-click a file in the Explorer or editor and choose **What Breaks If I Change This File?**
+2. Affected screens and routes turn amber. The list on the right shows the line of code that connects them.
+3. After Claude has worked, click **What may Claude's changes break?** in the bar below the map to do the same for all files it changed.
+
+It says "may be affected": it follows links in the code, it does not run anything, and it cannot follow links the map missed.
 
 ## Replay what Claude Code did
-Press play (or **Space**) at the bottom left to watch the last prompt step by step, or drag the slider. The AI agent cursor moves to each card Claude read or changed. For Claude sessions outside the map's chat this needs the hooks, see "How it learns what Claude does" below.
+Click **▶** at the bottom left of the map (or press **Space**) to watch the last prompt step by step, or drag the slider. To see an older prompt, click the **Agent Map** icon in the left bar and pick it from the list.
+
+## See Claude sessions from other windows
+The chat under the map needs no setup. To also see Claude Code sessions you run in a terminal or in Claude's own extension, turn on recording once per project. This needs Node.js, available as `node` in your terminal.
+
+1. Click **Turn on recording** at the bottom left of the map.
+2. Choose if it is for everyone on the project or only for you.
+3. Look at the change to your Claude settings and confirm it.
+4. Start a **new** Claude Code session in that folder and send a prompt.
+
+For these sessions the cursor points at the card, not at the button. To turn it off, press **Cmd+Shift+P** and run **Agent Map: Turn Off Recording of Claude (Remove Hooks)**. Do that before you uninstall Agent Map.
 
 ## Backend and frontend in different folders
 Open both in one workspace, or click **Add folder** and pick the other one. Agent Map only reads added folders. If you use the chat, your Claude Code may also change files in them.
@@ -78,6 +134,17 @@ The earlier 3D view is still there: **Agent Map: Open 3D Map**.
 
 ## How it learns what Claude does
 Run **Agent Map: Turn On Recording of Claude (Install Hooks)**. It shows the exact change to `.claude/settings.json` (or `settings.local.json`) as a diff and writes only if you confirm. The hook is a small Node script (`.claude/agent-map/hook.cjs`) that appends one line per prompt and tool call to `.claude/agent-map/events.jsonl`; the extension follows that file. Start a new Claude Code session afterwards. **Agent Map: Turn Off Recording of Claude (Remove Hooks)** takes them out again.
+
+## If something does not work
+| Problem | Try this |
+|---|---|
+| The map does not open | Press **Cmd+Shift+P** and run **Agent Map: Open Map**. A folder must be open |
+| The map is empty | The app may be in another folder: click **Add folder** |
+| "Claude Code was not found" | [Install Claude Code](https://claude.com/claude-code), sign in once in a terminal, then send the message again |
+| The button says "Choose model" | Click it and confirm. The list comes from your Claude Code, which has to start first |
+| A dropped picture opens in a tab | Hold **Shift** while you drag |
+| A command such as `/login` does not work in the chat | Click **+**, then **Continue in terminal** |
+| A link or screen is missing | Agent Map reads code by patterns and can miss some. [Report it](https://github.com/sinanGsr/agent-map/issues) |
 
 ## Build it yourself
 You need Node.js 20 or newer.

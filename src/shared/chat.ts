@@ -151,12 +151,14 @@ export type ChatFromWebview =
   | { type: 'chatModel'; model: string }
   | { type: 'chatEffort'; effort: string }
   /** A menu that needs the models or commands was opened. */
-  | { type: 'chatInfo' }
+  | { type: 'chatInfo'; /** Only if the user has agreed to Claude Code in this project before: no dialog. */ quiet?: boolean }
   | { type: 'chatPast' }
   /** Continue an earlier conversation. */
   | { type: 'chatResume'; id: string }
   | { type: 'chatFiles'; query: string }
   | { type: 'chatAttach' }
+  /** Files dropped from the editor's own file list, as URIs. */
+  | { type: 'chatDropped'; uris: string[] }
   /** Go on in a terminal, for what only works there. */
   | { type: 'chatTerminal' }
   /** Answer to a permission item. `answers`: question text -> chosen label(s), joined with ", ". */

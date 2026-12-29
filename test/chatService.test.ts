@@ -203,6 +203,21 @@ describe('ChatService', () => {
     expect(fake.sessions[1].o).toMatchObject({ model: '', effort: '' });
   });
 
+  it('learns the model quietly, but only where the user agreed before', async () => {
+    const t = setup();
+    t.chat.handle({ type: 'chatInfo', quiet: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fake.asked).toHaveLength(0);
+    expect(fake.sessions).toHaveLength(0);
+    await t.send('x');
+    fake.sessions[0].feed(init, result);
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 10); // idle: ended
+    t.chat.handle({ type: 'chatInfo', quiet: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fake.sessions).toHaveLength(2);
+    expect(fake.sessions[1].said).toEqual([]);
+  });
+
   it('starts nothing for a menu without consent', async () => {
     const t = setup();
     fake.answer = undefined;

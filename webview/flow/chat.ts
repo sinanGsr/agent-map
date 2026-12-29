@@ -2,6 +2,7 @@
 // Here: the frame (height, collapse, "Working…") and the messages. See chatList.ts and chatComposer.ts.
 import type { ChatFromWebview, ChatStatus, ChatToWebview } from '../../src/shared/chat';
 import { createComposer } from './chatComposer';
+import { createDrop } from './chatDrop';
 import { icon } from './chatIcons';
 import { createList } from './chatList';
 import { chatHeight, collapses, elapsed, maxHeight } from './chatModel';
@@ -54,7 +55,7 @@ export function createChat(host: ChatHost): Chat {
     host.post({ type: 'chatNew' });
     composer.focus();
   } }, icon('add'));
-  const fold = h('button', { type: 'button', class: 'c-tool c-fold', onclick: () => collapse(!saved.collapsed) }, icon('chevron'));
+  const fold = h('button', { type: 'button', class: 'c-tool c-fold', onclick: () => collapse(!saved.collapsed) }, icon('fold'));
   const composer = createComposer({
     post(msg) {
       if (msg.type === 'chatResume') save({ collapsed: false });
@@ -63,11 +64,14 @@ export function createChat(host: ChatHost): Chat {
     },
     sent: () => list.prompts(),
     draft: (draft) => save({ draft }),
-  }, saved.draft ?? '', [fresh, fold]);
+  }, saved.draft ?? '');
+  const title = h('span', { class: 'c-title' });
+  const head = h('div', { class: 'c-head' }, title, composer.history, fresh, fold);
+  const drop = createDrop({ files: composer.drop, uris: (uris) => host.post({ type: 'chatDropped', uris }) });
   const working = h('div', { class: 'c-working' });
   const handle = h('div', { class: 'c-handle', role: 'separator', tabindex: 0, 'aria-orientation': 'horizontal', 'aria-label': 'Resize the chat', title: 'Drag to resize, double-click to collapse' });
   const foot = h('div', { class: 'c-foot' }, h('div', { class: 'c-col' }, working, composer.el));
-  const el = h('section', { id: 'chat', 'aria-label': 'Chat with Claude Code' }, handle, list.el, foot, spoken);
+  const el = h('section', { id: 'chat', 'aria-label': 'Chat with Claude Code' }, handle, head, list.el, foot, spoken, drop);
   el.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !e.isComposing && status.busy) host.post({ type: 'chatStop' });
   });
@@ -78,7 +82,9 @@ export function createChat(host: ChatHost): Chat {
   function layout(): void {
     const empty = list.empty();
     const closed = empty || !!saved.collapsed;
-    const height = chatHeight(saved.height, window.innerHeight, foot.offsetHeight);
+    const fixed = foot.offsetHeight + head.offsetHeight;
+    const height = chatHeight(saved.height, window.innerHeight, fixed);
+    title.textContent = list.prompts()[0]?.replace(/\s+/g, ' ') ?? 'Chat with your Claude Code';
     list.el.hidden = closed;
     el.style.height = closed ? 'auto' : `${height}px`;
     handle.hidden = fresh.hidden = fold.hidden = empty;
@@ -86,16 +92,16 @@ export function createChat(host: ChatHost): Chat {
     fold.title = closed ? 'Show the conversation' : 'Hide the conversation';
     fold.setAttribute('aria-label', fold.title);
     fold.setAttribute('aria-expanded', String(!closed));
-    handle.setAttribute('aria-valuemin', String(foot.offsetHeight));
+    handle.setAttribute('aria-valuemin', String(fixed));
     handle.setAttribute('aria-valuemax', String(maxHeight(window.innerHeight)));
-    handle.setAttribute('aria-valuenow', String(closed ? foot.offsetHeight : height));
+    handle.setAttribute('aria-valuenow', String(closed ? fixed : height));
   }
   const collapse = (collapsed: boolean) => {
     save({ collapsed });
     layout();
   };
   function resize(height: number): void {
-    if (collapses(height, foot.offsetHeight)) saved.collapsed = true; // the height from before comes back later
+    if (collapses(height, foot.offsetHeight + head.offsetHeight)) saved.collapsed = true; // the height from before comes back later
     else {
       saved.collapsed = false;
       saved.height = Math.min(Math.round(height), maxHeight(window.innerHeight));

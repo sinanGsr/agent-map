@@ -18,10 +18,13 @@ export interface Composer {
   focus(): void;
   status(s: ChatStatus): void;
   onMessage(msg: ChatToWebview): void;
+  /** Opens earlier chats: belongs to the head of the panel. */
+  history: HTMLElement;
+  /** Files dropped from the desktop. */
+  drop(files: File[]): void;
 }
 
-/** @param extra buttons that belong to the whole chat (new, collapse): they share the row to save height. */
-export function createComposer(host: ComposerHost, draft: string, extra: HTMLElement[]): Composer {
+export function createComposer(host: ComposerHost, draft: string): Composer {
   let status: ChatStatus = { busy: false, mode: 'settings', model: '', effort: '' };
   let info: ChatInfo | null = null;
   let past: ChatPast[] | null = null;
@@ -79,6 +82,8 @@ export function createComposer(host: ComposerHost, draft: string, extra: HTMLEle
   });
   text.addEventListener('click', () => suggest.update());
   text.addEventListener('blur', () => suggest.close());
+  // So that the buttons name the real model before the first message.
+  text.addEventListener('focus', () => host.post({ type: 'chatInfo', quiet: true }), { once: true });
   text.addEventListener('keydown', (e) => {
     // Enter also picks a word in Japanese, Chinese and other input methods: that must not send.
     // 229 is the same signal from browsers that end the composition before the key event.
@@ -156,13 +161,13 @@ export function createComposer(host: ComposerHost, draft: string, extra: HTMLEle
 
   const modeName = h('span');
   const mode = createMenu({
-    button: chip('c-mode', modeName, icon('chevron')), label: 'Mode', picked: focus,
+    button: chip('c-mode', modeName, icon('chevron')), label: 'Mode', picked: focus, right: true,
     rows: () => MODES.filter((m) => m.mode !== 'auto' || modelInUse(info, status)?.auto !== false).map((m) => ({ name: m.name, hint: m.hint, checked: m.mode === status.mode, pick: () => host.post({ type: 'chatMode', mode: m.mode }) })),
   });
 
   const modelName = h('span');
   const model = createMenu({
-    button: chip('c-mode c-model', modelName, icon('chevron')), label: 'Model', picked: focus, opened: askInfo,
+    button: chip('c-mode c-model', modelName, icon('chevron')), label: 'Model', picked: focus, right: true, opened: askInfo,
     rows: () => {
       if (!info) return [{ heading: 'Asking Claude Code for your models…' }];
       const pick = (value: string) => () => host.post({ type: 'chatModel', model: value });
@@ -176,7 +181,7 @@ export function createComposer(host: ComposerHost, draft: string, extra: HTMLEle
 
   const effortNameEl = h('span');
   const effort = createMenu({
-    button: chip('c-mode', effortNameEl, icon('chevron')), label: 'Effort', picked: focus,
+    button: chip('c-mode', effortNameEl, icon('chevron')), label: 'Effort', picked: focus, right: true,
     rows: () => {
       const pick = (value: string) => () => host.post({ type: 'chatEffort', effort: value });
       return [
@@ -188,15 +193,14 @@ export function createComposer(host: ComposerHost, draft: string, extra: HTMLEle
   });
 
   const attach = createMenu({
-    button: chip('c-tool', icon('clip')), label: 'Add', picked: focus,
+    button: chip('c-tool', icon('add')), label: 'Add', picked: focus,
     rows: () => [
-      { name: 'Attach image or file…', hint: 'You can also paste an image', pick: () => host.post({ type: 'chatAttach' }) },
+      { name: 'Attach image or file…', hint: 'Or paste an image, or drop it with Shift held', pick: () => host.post({ type: 'chatAttach' }) },
       { name: 'Mention a file', hint: 'Or type @', pick: () => { insertTrigger('@'); } },
-      { name: 'Commands', hint: 'Or type / at the start', pick: () => { insertTrigger('/'); } },
       { name: 'Continue in terminal', hint: 'For what only works there, such as /login or /mcp', disabled: status.busy, pick: () => host.post({ type: 'chatTerminal' }) },
     ],
   });
-  attach.button.title = 'Attach, mention, commands';
+  attach.button.title = 'Add images and files';
   attach.button.setAttribute('aria-label', attach.button.title);
   function insertTrigger(sign: '/' | '@'): void {
     if (sign === '/') text.setRangeText('/', 0, 0, 'end');
@@ -223,6 +227,8 @@ export function createComposer(host: ComposerHost, draft: string, extra: HTMLEle
   history.button.title = 'Earlier chats';
   history.button.setAttribute('aria-label', 'Earlier chats');
 
+  const commands = h('button', { type: 'button', class: 'c-tool', title: 'Commands ( / )', 'aria-label': 'Commands', onclick: () => insertTrigger('/') }, icon('slash'));
+
   const editorName = h('span');
   const mentionEditor = h('button', { type: 'button', class: 'c-mode c-editor', onclick: () => insert(editor.text) }, icon('file'), editorName);
   mentionEditor.hidden = true;
@@ -237,18 +243,12 @@ export function createComposer(host: ComposerHost, draft: string, extra: HTMLEle
     text.focus(); // the button goes away
   } }, icon('stop'));
   const box = h('div', { class: 'c-box' }, suggest.el, chips, text, note, h('div', { class: 'c-tools' },
-    attach.el, mode.el, model.el, effort.el, mentionEditor, h('span', { class: 'c-gap' }), meter, history.el, ...extra, stop, send));
+    attach.el, commands, mentionEditor, h('span', { class: 'c-gap' }), meter, mode.el, model.el, effort.el, stop, send));
   // The whole box looks like the text field, so a click anywhere in it starts typing.
   box.addEventListener('mousedown', (e) => {
     if ((e.target as Element).closest('button, textarea, .c-menu')) return;
     e.preventDefault();
     text.focus();
-  });
-  // In VS Code a drop reaches the page only while Shift is held; the editor takes it otherwise.
-  box.addEventListener('dragover', (e) => e.preventDefault());
-  box.addEventListener('drop', (e) => {
-    e.preventDefault();
-    if (e.dataTransfer) addFiles(e.dataTransfer.files);
   });
   let width = 0;
   new ResizeObserver(() => {
@@ -286,6 +286,11 @@ export function createComposer(host: ComposerHost, draft: string, extra: HTMLEle
   send.disabled = !draft.trim();
   return {
     el: box,
+    history: history.el,
+    drop(files) {
+      if (!addFiles(files)) hint('Only images can be dropped from outside the editor. Use + for other files.');
+      text.focus();
+    },
     focus,
     status(s) {
       status = s;

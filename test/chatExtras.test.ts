@@ -3,6 +3,7 @@ import { itemsOf, titleOf } from '../src/chat/history';
 import { mention, searchFiles } from '../src/chat/mentions';
 import { chatArgs } from '../src/chat/session';
 import type { ToolEnv } from '../src/chat/toolFacts';
+import { urisOf } from '../webview/flow/chatDrop';
 import { ago, effortLabel, modelLabel, searchCommands, triggerAt } from '../webview/flow/chatModel';
 
 const env: ToolEnv = { resolve: (p) => p, fileKey: (p) => p.slice(1), shortPath: (p) => p.slice(1), exists: () => true, read: () => { throw new Error('must not read files'); } };
@@ -37,7 +38,7 @@ describe('menus', () => {
   const info = { models: [{ ...opus, value: 'default', name: 'Default (recommended)' }, opus, { ...opus, value: 'mini', id: 'm', name: 'Mini', efforts: [] }], commands: [] };
   const s = { busy: false, mode: 'settings' as const, model: '', effort: '' };
   it('names the model that is really used', () => {
-    expect(modelLabel(null, s)).toBe('Model');
+    expect(modelLabel(null, s)).toBe('Choose model');
     expect(modelLabel(info, { ...s, applied: { model: 'o-1', effort: 'low' } })).toBe('Opus');
     expect(effortLabel(info, { ...s, applied: { model: 'o-1', effort: 'low' } })).toBe('Low');
     expect(effortLabel(info, { ...s, model: 'mini', effort: 'low' })).toBe('');
@@ -77,5 +78,13 @@ describe('earlier chats', () => {
     expect(titleOf(text)).toBe('Add a button');
     expect(titleOf(`${text}\n${lines({ type: 'ai-title', aiTitle: 'Cancel button' })}`)).toBe('Cancel button');
     expect(titleOf('{"type":"mode"}')).toBe('');
+  });
+});
+
+describe('dropped files', () => {
+  const data = (d: Record<string, string>) => ({ getData: (t: string) => d[t] ?? '' });
+  it('reads what the editor puts in a drag', () => {
+    expect(urisOf(data({ 'application/vnd.code.uri-list': 'file:///a/b.png\r\nfile:///a/c.ts', resourceurls: '["file:///a/b.png"]' }))).toEqual(['file:///a/b.png', 'file:///a/c.ts']);
+    expect(urisOf(data({ resourceurls: 'not json', 'application/vnd.code.uri-list': 'https://x.y/z.png' }))).toEqual([]);
   });
 });

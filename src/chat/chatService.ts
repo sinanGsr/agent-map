@@ -24,6 +24,7 @@ const MODEL_KEY = 'agentMap.chat.model';
 const EFFORT_KEY = 'agentMap.chat.effort';
 /** Models and commands of last time, so the menus are filled before Claude Code has started. */
 const INFO_KEY = 'agentMap.chat.info';
+const APPLIED_KEY = 'agentMap.chat.applied';
 const MAX_ITEMS = 500;
 /** A word at a time would be a message per word. */
 const STREAM_MS = 50;
@@ -82,6 +83,7 @@ export class ChatService implements vscode.Disposable {
     this.model = state.get(MODEL_KEY, '');
     this.effort = state.get(EFFORT_KEY, '');
     this.info = state.get<ChatInfo | null>(INFO_KEY, null);
+    this.applied = state.get<ChatStatus['applied']>(APPLIED_KEY);
     this.editor = new EditorLink(flow, (msg) => this.posted.fire(msg));
   }
 
@@ -111,6 +113,7 @@ export class ChatService implements vscode.Disposable {
         break;
       case 'chatInfo': {
         const chat = this.chats;
+        if (msg.quiet && !(vscode.workspace.isTrusted && this.agreed(this.dirs()))) break;
         if (!this.session) this.queue(() => this.warmUp(chat), (err) => `Could not ask Claude Code for its models. ${err}`);
         break;
       }
@@ -125,6 +128,9 @@ export class ChatService implements vscode.Disposable {
         break;
       case 'chatAttach':
         void this.editor.attach().catch((err: Error) => this.notice('error', `Could not attach the file. ${err.message}`));
+        break;
+      case 'chatDropped':
+        void this.editor.dropped(msg.uris).catch((err: Error) => this.notice('error', `Could not attach the file. ${err.message}`));
         break;
       case 'chatTerminal':
         this.terminal();
@@ -187,14 +193,18 @@ export class ChatService implements vscode.Disposable {
     return [main, ...this.flow.roots().map((r) => r.dir).filter((d) => d !== main)];
   }
 
+  private agreed(dirs: string[]): boolean {
+    const known = this.state.get<string[]>(CONFIRMED_KEY, []);
+    return dirs.every((d) => known.includes(d));
+  }
+
   /** `otherwise`: shown when the user says no. */
   private async confirm(dirs: string[], otherwise: string): Promise<boolean> {
     if (!vscode.workspace.isTrusted) {
       this.notice('error', `Claude Code does not run in a folder you have not trusted. ${otherwise}`);
       return false;
     }
-    const known = this.state.get<string[]>(CONFIRMED_KEY, []);
-    if (dirs.every((d) => known.includes(d))) return true;
+    if (this.agreed(dirs)) return true;
     const ok = await vscode.window.showWarningMessage(
       'Let your Claude Code work in this project?',
       {
@@ -254,6 +264,7 @@ export class ChatService implements vscode.Disposable {
   private askApplied(): void {
     this.ask('get_settings', {}, (data) => {
       this.applied = parseApplied(data) ?? this.applied;
+      void this.state.update(APPLIED_KEY, this.applied);
       this.postStatus();
     });
   }

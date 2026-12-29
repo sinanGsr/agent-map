@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.6
+- Clearer chat box: add and commands on the left; mode, model, effort and send on the right
+- Drop pictures, or files from the editor's file list, anywhere on the map while holding Shift
+- The model you use is shown before the first message
+- New step-by-step guide in the README
+
 ## 0.0.5
 - The chat box can do more: choose the model and effort, run `/` commands, mention files with `@`, attach or paste images, and add the file or lines you have open
 - Open and continue earlier chats of the project, or continue one in the terminal

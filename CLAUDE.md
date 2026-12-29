@@ -40,6 +40,7 @@ Helps a developer who uses Claude Code stay in control of their codebase. Git sh
 - `src/shared/chat.ts`: the contract. `src/chat/`: `protocol.ts` and `toolFacts.ts` (pure: Claude Code's stream-json lines → chat items and cursor steps), `session.ts` (the process), `chatService.ts` (conversation, confirmation, stop, idle end; outlives the webview)
 - Also in `src/chat/`: `info.ts` (models and commands, asked from the CLI, never a fixed list), `history.ts` (earlier chats, read from `~/.claude/projects`), `mentions.ts`, `editorLink.ts` (open file, attachments)
 - `webview/flow/chat*.ts`, `markdown.ts`: the chat UI, styles in `resources/chat.css`
+- `chatDrop.ts`: VS Code and Cursor pass a drag to a webview only while Shift is held; we can only show a reminder.
 - The open file or selection is only offered as a button, never added by itself: that would cost tokens nobody asked for.
 - `webview/flow/agent*.ts`: `agentTarget.ts` (step → card or piece of a screen), `agentQueue.ts` (pace), `agentTrail.ts` (steps from recorded activity), `agentWords.ts` are pure; `agentFollow.ts`, `agentCursor.ts`, `agent.ts` draw. Styles in `resources/agent.css`
 - Agent Map edits nothing and adds nothing to the prompt. The cursor is computed from the event stream, so it costs no tokens.
