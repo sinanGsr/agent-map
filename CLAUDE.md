@@ -5,7 +5,7 @@ Helps a developer who uses Claude Code stay in control of their codebase. Git sh
 ## Working agreement (read first)
 - The developer wants to **understand** this code, not just own it. Build in the stages below. **Stop after each stage**, summarize what changed and explain the key decisions and trade-offs in plain language.
 - Prefer small, readable modules over clever code. Comment the *why*, not the *what*.
-- Never add network calls, telemetry, an HTTP server or a CDN dependency. One exception, asked for by the developer: "Connect with AI" runs the user's own `claude` CLI, read-only, only after a click and a confirmation that names the folders.
+- Never add network calls, telemetry, an HTTP server or a CDN dependency. Two exceptions, asked for by the developer, both run the user's own `claude` CLI after a confirmation that names the folders: "Connect with AI" (read-only), and the chat under the map (the user's own settings and permissions decide).
 - Never write to the user's `.claude/settings.json` (or any setting) without showing the exact change and getting confirmation in VS Code.
 
 ## Commands
@@ -16,7 +16,7 @@ Helps a developer who uses Claude Code stay in control of their codebase. Git sh
 - Run in VS Code: press **F5** ("Run Agent Map"), then in the new window run **Agent Map: Open** from the Command Palette.
 
 ## Layout
-- `src/extension.ts`: activation, command registration (lazy: activates on command or when the sidebar opens)
+- `src/extension.ts`: activation, command registration (activates after startup and opens the map, unless `agentMap.openOnStartup` is off)
 - `src/agentService.ts`: UI-independent state: change sets, file index, workspace watcher, watcher attribution
 - `src/mapPanel.ts`: the webview panel, CSP, host⇄webview messaging (full sync on `ready`, then debounced deltas)
 - `src/model/`: pure logic, no `vscode` import, unit-tested: `tree.ts`, `events.ts` (JSONL parsing), `changeSets.ts` (grouping), `exclude.ts`. Plus `workspaceScan.ts` (uses vscode)
@@ -35,6 +35,16 @@ Helps a developer who uses Claude Code stay in control of their codebase. Git sh
 - `src/sources/claudeCli.ts`: runs the user's Claude Code. `src/shared/flow.ts`: graph and message types
 - `webview/flow/`: `layout.ts`, `impact.ts` (pure), `main.ts` (DOM cards + SVG lines); styles in `resources/flow.css`
 
+### Chat and the "AI agent" cursor (on the flow map)
+- `src/shared/chat.ts`: the contract. `src/chat/`: `protocol.ts` and `toolFacts.ts` (pure: Claude Code's stream-json lines → chat items and cursor steps), `session.ts` (the process), `chatService.ts` (conversation, confirmation, stop, idle end; outlives the webview)
+- Also in `src/chat/`: `info.ts` (models and commands, asked from the CLI, never a fixed list), `history.ts` (earlier chats, read from `~/.claude/projects`), `mentions.ts`, `editorLink.ts` (open file, attachments)
+- `webview/flow/chat*.ts`, `markdown.ts`: the chat UI, styles in `resources/chat.css`
+- The open file or selection is only offered as a button, never added by itself: that would cost tokens nobody asked for.
+- `webview/flow/agent*.ts`: `agentTarget.ts` (step → card or piece of a screen), `agentQueue.ts` (pace), `agentTrail.ts` (steps from recorded activity), `agentWords.ts` are pure; `agentFollow.ts`, `agentCursor.ts`, `agent.ts` draw. Styles in `resources/agent.css`
+- Agent Map edits nothing and adds nothing to the prompt. The cursor is computed from the event stream, so it costs no tokens.
+- If it is unclear which button an edit is about, point at the card: a wrong pointer is worse than a vague one.
+- With the hooks installed they report the chat's session too, so the chat must not feed the change sets itself (steps would double).
+
 ## Core design: the flow map
 - Three bands, top to bottom: database (cylinders), backend (routes, jobs), frontend (screens). Arrows point the way data moves: read = down, write = up.
 - Links are traced function by function, not file by file. Otherwise one shared `api.ts` would connect every screen to every route.
@@ -42,7 +52,7 @@ Helps a developer who uses Claude Code stay in control of their codebase. Git sh
 - Zoomed out, only the main lines are drawn (box to box, the strongest per box: `mainLines`); zooming in, hovering or "All lines" shows the rest. "Reset view" (R) restores the first view.
 - Screens are drawn as a phone or browser with the real titles, fields and buttons from the code (`wire.ts` per file, unfolded through components in `link.ts`, drawn by `webview/flow/preview.ts`). Tables list their columns (`columns.ts`).
 - Above 70 nodes, boxes fold into single cards; click one to see only its flow. A click on a card lights up its whole path.
-- Replay: the panel sends the current change set's `trail`; `main.ts` shows the state after step k and moves one dot. Its timer exists only while playing (idle CPU stays ~0).
+- Replay: the panel sends the current change set's `trail`; `main.ts` shows the state after step k and moves the agent cursor. Its timer exists only while playing (idle CPU stays ~0).
 - Impact (`webview/flow/impact.ts`, pure): walks the links backwards from a node, a file (`graph.owners`: file → the nodes that run it) or Claude's changed files. Always worded "may be affected". A miss is worse here than elsewhere, so tables passed to a helper by name (`usePaged('trips')`) are resolved at the caller (`tableParams` in `extract.ts`).
 - Speed: measured, the cost was painting in the webview, not our code, so a native (C++) rewrite would not help. Rules that keep it fast: camera changes go through `move()` (one update per frame, `will-change` only while moving); never set a CSS variable on `#view` or `#world` per frame (it restyles every card); no transitions on cards or lines; lit lines live in their own SVG (`#lit`); `.device` uses `content-visibility`.
 - Opening: `src/flow/graphCache.ts` keeps the last graph in the extension's storage and shows it until the fresh scan arrives. The worker survives 5 minutes after the panel closes.
@@ -76,7 +86,7 @@ Helps a developer who uses Claude Code stay in control of their codebase. Git sh
 Untouched nodes: soft, low-saturation teal→indigo by branch (never warm: warm reads as a state). Blue = read, orange = edited, green = created, red = deleted, violet = the agent (probe + trail), white star = file open in the editor, amber outline = impacted (Stage 5), small dot = unreviewed (Stage 5). Star size = lines changed (log scale). The current agent file pulses with a sonar ring. The camera follows gently (toggleable).
 
 ## Performance budget (must meet)
-- Lazy activation. Under 100 ms added to VS Code startup.
+- Activation only after startup (`onStartupFinished`). Under 100 ms added to VS Code startup.
 - Floor layout for 10,000 files under 300 ms. Send the webview only diffs (debounce 150 ms).
 - Idle CPU close to 0%. `.vsix` under 2 MB. three.js bundled by esbuild; strict CSP with a nonce.
 

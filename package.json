@@ -2,7 +2,7 @@
   "name": "agent-map",
   "displayName": "Agent Map: Codebase Visualization",
   "description": "Your codebase as a live architecture diagram, from database to backend to screens. See what Claude Code changes and what a change may break.",
-  "version": "0.0.3",
+  "version": "0.0.5",
   "publisher": "codeDemolish",
   "author": "codeDemolish",
   "license": "MIT",
@@ -38,8 +38,20 @@
     "Other"
   ],
   "main": "./dist/extension.js",
-  "activationEvents": [],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "contributes": {
+    "configuration": {
+      "title": "Agent Map",
+      "properties": {
+        "agentMap.openOnStartup": {
+          "type": "boolean",
+          "default": true,
+          "description": "Open the map when you open a project."
+        }
+      }
+    },
     "commands": [
       {
         "command": "agentMap.open",

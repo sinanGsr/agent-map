@@ -1,0 +1,565 @@
+// The conversation under the map. Agent Map edits nothing: the text goes unchanged to the user's own
+// Claude Code, and what that reports becomes chat entries, cursor steps and steps of the change set.
+// Lives as long as the extension, because the webview is torn down whenever its tab is hidden.
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import * as path from 'node:path';
+import * as vscode from 'vscode';
+import type { FlowService } from '../flowService';
+import { toWorkspaceRelative } from '../model/events';
+import { isExcluded } from '../model/exclude';
+import type { ChatFromWebview, ChatImage, ChatInfo, ChatItem, ChatMode, ChatStatus, ChatToWebview } from '../shared/chat';
+import { findClaude } from '../sources/claudeCli';
+import { hooksIn } from '../sources/hooks/installHooks';
+import { EditorLink, realPath } from './editorLink';
+import { loadChat, pastChats } from './history';
+import { parseApplied, parseContext, parseInfo } from './info';
+import { Protocol, type ProtocolEvent } from './protocol';
+import { ChatSession } from './session';
+import type { ToolEnv } from './toolFacts';
+
+const CONFIRMED_KEY = 'agentMap.chat.confirmedFolders';
+const MODEL_KEY = 'agentMap.chat.model';
+const EFFORT_KEY = 'agentMap.chat.effort';
+/** Models and commands of last time, so the menus are filled before Claude Code has started. */
+const INFO_KEY = 'agentMap.chat.info';
+const MAX_ITEMS = 500;
+/** A word at a time would be a message per word. */
+const STREAM_MS = 50;
+/** After Stop, how long Claude Code gets to end the turn itself. */
+const STOP_MS = 3000;
+/** Without a message for this long the process is ended; the next message continues the conversation. */
+const IDLE_MS = 5 * 60_000;
+const READ_MAX = 1024 * 1024;
+/** One name for the whole conversation: the real session id is not known when the first prompt is sent. */
+const CHANGE_SET_SESSION = 'agent-map-chat';
+
+export class ChatService implements vscode.Disposable {
+  private items: ChatItem[] = [];
+  private mode: ChatMode = 'settings';
+  private model: string;
+  private effort: string;
+  private info: ChatInfo | null;
+  private applied: ChatStatus['applied'];
+  private context: number | undefined;
+  /** Our questions to Claude Code that are still open, by request id. */
+  private readonly asked = new Map<string, (data: unknown) => void>();
+  private readonly editor: EditorLink;
+  private chats = 0;
+  private protocol: Protocol;
+  private session: ChatSession | undefined;
+  /** What the running process was started with. If that changed, it is replaced before the next message. */
+  private launched = '';
+  /** Claude Code's id of the conversation, to continue it in a new process. */
+  private resumeId: string | undefined;
+  /** The running process has reported its session, so the id is good. */
+  private confirmedId = false;
+  private restartWhenIdle = false;
+  /** Messages the user sent, but stopped before Claude read them. */
+  private readonly dropped = new Map<string, string>();
+  private modeRequest: string | undefined;
+  /** The hooks report this process to the change sets, so we must not. Fixed while the process lives. */
+  private hooked = false;
+  /** Sending has waits in it (the confirmation, the settings file). One after the other keeps the order. */
+  private sending: Promise<void> = Promise.resolve();
+  private realDirs: { real: string; dir: string }[] = [];
+
+  private delayed: ChatItem | undefined;
+  private streamTimer: ReturnType<typeof setTimeout> | undefined;
+  private stopTimer: ReturnType<typeof setTimeout> | undefined;
+  private idleTimer: ReturnType<typeof setTimeout> | undefined;
+  private lastStatus = '';
+
+  private readonly posted = new vscode.EventEmitter<ChatToWebview>();
+  readonly onDidPost = this.posted.event;
+
+  constructor(
+    private readonly state: vscode.Memento,
+    private readonly flow: FlowService,
+  ) {
+    this.protocol = this.newProtocol();
+    this.model = state.get(MODEL_KEY, '');
+    this.effort = state.get(EFFORT_KEY, '');
+    this.info = state.get<ChatInfo | null>(INFO_KEY, null);
+    this.editor = new EditorLink(flow, (msg) => this.posted.fire(msg));
+  }
+
+  /** Everything a webview needs that was just (re)loaded. */
+  snapshot(): ChatToWebview[] {
+    const step = this.protocol.currentStep();
+    return [
+      { type: 'chat', items: this.items, status: this.status() },
+      ...(step ? [{ type: 'agentStep' as const, step }] : []),
+      { type: 'chatInfo', info: this.info },
+      this.editor.active(),
+    ];
+  }
+
+  handle(msg: ChatFromWebview): void {
+    switch (msg.type) {
+      case 'chatSend': {
+        const chat = this.chats;
+        this.queue(() => this.send(msg.text, msg.images ?? [], chat), (err) => `Could not send the message. ${err}\n\n${msg.text}`);
+        break;
+      }
+      case 'chatModel':
+        this.setModel(msg.model);
+        break;
+      case 'chatEffort':
+        this.setEffort(msg.effort);
+        break;
+      case 'chatInfo': {
+        const chat = this.chats;
+        if (!this.session) this.queue(() => this.warmUp(chat), (err) => `Could not ask Claude Code for its models. ${err}`);
+        break;
+      }
+      case 'chatPast':
+        void pastChats(this.home()).then((chats) => this.posted.fire({ type: 'chatPast', chats }));
+        break;
+      case 'chatResume':
+        this.queue(() => this.resume(msg.id), (err) => `Could not open that conversation. ${err}`);
+        break;
+      case 'chatFiles':
+        void this.editor.search(msg.query);
+        break;
+      case 'chatAttach':
+        void this.editor.attach().catch((err: Error) => this.notice('error', `Could not attach the file. ${err.message}`));
+        break;
+      case 'chatTerminal':
+        this.terminal();
+        break;
+      case 'chatStop':
+        this.stop();
+        break;
+      case 'chatNew':
+        this.reset();
+        break;
+      case 'chatMode':
+        this.setMode(msg.mode);
+        break;
+      case 'chatAnswer':
+        this.apply(this.protocol.answer(msg.id, msg.allow, msg.answers));
+        break;
+    }
+  }
+
+  // --- sending ---
+
+  private queue(run: () => Promise<void>, failed: (err: string) => string): void {
+    this.sending = this.sending.then(run).catch((err: Error) => this.notice('error', failed(err.message)));
+  }
+
+  private async send(text: string, images: ChatImage[], chat: number): Promise<void> {
+    if (!text.trim() && !images.length) return;
+    const dirs = this.dirs();
+    if (!(await this.confirm(dirs, `Not sent:\n\n${text}`)) || !(await this.ensure(dirs, chat))) return;
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+    const id = randomUUID();
+    this.apply(this.protocol.sent(id, text, images.length));
+    this.session?.say(id, text, images); // during a turn as well: Claude Code queues it or takes it in
+  }
+
+  /** Start Claude Code without a message, to learn its models and commands. Uses no tokens. */
+  private async warmUp(chat: number): Promise<void> {
+    const dirs = this.dirs();
+    if (this.session || !(await this.confirm(dirs, 'The models and commands come from your Claude Code. Open the menu again to start it.'))) return;
+    if (await this.ensure(dirs, chat)) this.idleSoon();
+  }
+
+  /** A process that fits the current folders, hooks and choices. False: the conversation was replaced meanwhile. */
+  private async ensure(dirs: string[], chat: number): Promise<boolean> {
+    if (!this.protocol.busy || !this.session) {
+      const hooked = !!(await hooksIn(this.flow.agent.folder.uri));
+      if (chat !== this.chats) return false; // "New chat" in the meantime
+      // Hooks and folders are read when Claude Code starts, so a change of them needs a new process.
+      const launch = JSON.stringify([dirs, hooked]);
+      if (this.session && (this.launched !== launch || this.restartWhenIdle)) this.endSession();
+      if (!this.session) this.start(dirs, hooked, launch);
+    }
+    return true;
+  }
+
+  /** The agent's folder first: that is where Claude Code runs. */
+  private dirs(): string[] {
+    const main = this.flow.agent.folder.uri.fsPath;
+    return [main, ...this.flow.roots().map((r) => r.dir).filter((d) => d !== main)];
+  }
+
+  /** `otherwise`: shown when the user says no. */
+  private async confirm(dirs: string[], otherwise: string): Promise<boolean> {
+    if (!vscode.workspace.isTrusted) {
+      this.notice('error', `Claude Code does not run in a folder you have not trusted. ${otherwise}`);
+      return false;
+    }
+    const known = this.state.get<string[]>(CONFIRMED_KEY, []);
+    if (dirs.every((d) => known.includes(d))) return true;
+    const ok = await vscode.window.showWarningMessage(
+      'Let your Claude Code work in this project?',
+      {
+        modal: true,
+        detail:
+          `Folders:\n${dirs.map((d) => `• ${d}`).join('\n')}\n\n` +
+          'Agent Map starts the Claude Code installed on this computer, with your account, settings and permissions. ' +
+          'It may read and change files and run commands there, and it uses your Claude plan. Agent Map only passes on what you type and shows what Claude does.',
+      },
+      'Start Claude Code',
+    );
+    if (ok !== 'Start Claude Code') {
+      this.notice('info', otherwise);
+      return false;
+    }
+    await this.state.update(CONFIRMED_KEY, dirs);
+    return true;
+  }
+
+  // --- the process ---
+
+  private start(dirs: string[], hooked: boolean, launch: string): void {
+    this.launched = launch;
+    this.hooked = hooked;
+    this.confirmedId = false;
+    this.restartWhenIdle = false;
+    this.modeRequest = undefined;
+    this.realDirs = dirs.map((dir) => ({ real: realPath(dir), dir }));
+    this.session = new ChatSession({
+      dirs,
+      mode: this.mode,
+      model: this.model,
+      effort: this.effort,
+      resume: this.resumeId,
+      onLine: (line) => {
+        this.apply(this.protocol.line(line));
+        // Also output outside a turn (a background task) shows that the process is in use.
+        if (!this.protocol.busy) this.idleSoon();
+      },
+      onExit: (error, notFound) => this.exited(error, notFound),
+    });
+    this.ask('initialize', {}, (data) => {
+      const info = parseInfo(data);
+      if (!info) return;
+      this.info = info;
+      void this.state.update(INFO_KEY, info);
+      this.posted.fire({ type: 'chatInfo', info });
+    });
+    this.askApplied();
+  }
+
+  /** A question to Claude Code itself, not to the model. An older version that does not know it is no problem. */
+  private ask(subtype: string, fields: object, done: (data: unknown) => void): void {
+    if (this.session) this.asked.set(this.session.control(subtype, fields), done);
+  }
+
+  private askApplied(): void {
+    this.ask('get_settings', {}, (data) => {
+      this.applied = parseApplied(data) ?? this.applied;
+      this.postStatus();
+    });
+  }
+
+  private exited(error: string | undefined, notFound: boolean): void {
+    this.session = undefined;
+    this.asked.clear();
+    // It never got as far as its session: do not try to continue the same broken one forever.
+    if (!this.confirmedId && !notFound) this.resumeId = undefined;
+    const { busy, stopping } = this.protocol;
+    this.apply(this.protocol.close());
+    if (notFound) {
+      this.notice('error', 'Claude Code was not found on this computer. Install it (https://claude.com/claude-code), sign in once in a terminal, then send your message again.');
+    } else if (!stopping && (error || busy) && !this.justFailed()) {
+      this.notice('error', `Claude Code ended unexpectedly. ${(error ?? '').slice(0, 400)}`.trim());
+    }
+  }
+
+  /** Claude Code often reports the reason itself before it ends. */
+  private justFailed(): boolean {
+    const last = this.items.at(-1);
+    return last?.kind === 'notice' && last.level === 'error';
+  }
+
+  private endSession(now = false): void {
+    this.clearTimers();
+    this.asked.clear();
+    this.session?.end(now);
+    this.session = undefined;
+  }
+
+  private idleSoon(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = this.session && setTimeout(() => this.endSession(), IDLE_MS);
+  }
+
+  private stop(): void {
+    if (!this.protocol.busy || this.protocol.stopping) return;
+    this.protocol.stopping = true;
+    const unread = this.protocol.unreadMessages();
+    for (const [id, text] of unread) this.dropped.set(id, text);
+    this.session?.interrupt(unread.map(([id]) => id));
+    if (this.stopTimer) clearTimeout(this.stopTimer);
+    this.stopTimer = setTimeout(() => {
+      // Typed after Stop, and lost with the process.
+      for (const [id, text] of this.protocol.unreadMessages()) this.dropped.set(id, text);
+      this.endSession(true);
+      this.apply(this.protocol.close());
+      this.stopped();
+    }, STOP_MS);
+  }
+
+  private stopped(): void {
+    const lost = [...this.dropped.values()];
+    this.dropped.clear();
+    this.notice('info', lost.length ? `Stopped. Claude did not read:\n\n${lost.join('\n\n')}` : 'Stopped.');
+  }
+
+  private async resume(id: string): Promise<void> {
+    const items = await loadChat(this.home(), id, this.toolEnv(), `c${this.chats + 1}-old-`);
+    this.reset();
+    this.items = items;
+    this.resumeId = id;
+    this.posted.fire({ type: 'chat', items, status: this.status() });
+  }
+
+  /** The folder Claude Code runs in, as it names it itself. */
+  private home(): string {
+    return realPath(this.flow.agent.folder.uri.fsPath);
+  }
+
+  private terminal(): void {
+    if (this.protocol.busy) return;
+    this.endSession(); // two processes must not write to one conversation
+    const terminal = vscode.window.createTerminal({ name: 'Claude Code', cwd: this.flow.agent.folder.uri });
+    terminal.show();
+    terminal.sendText(`"${findClaude()}"${this.resumeId ? ` --resume ${this.resumeId}` : ''}`);
+  }
+
+  private reset(): void {
+    this.endSession(true);
+    this.apply(this.protocol.close()); // ends the change set and takes the cursor away
+    this.chats++;
+    this.dropped.clear();
+    this.items = [];
+    this.resumeId = undefined;
+    this.context = undefined;
+    this.lastStatus = '';
+    this.protocol = this.newProtocol();
+    this.posted.fire({ type: 'chat', items: [], status: this.status() });
+  }
+
+  private setModel(model: string): void {
+    if (model === this.model) return;
+    this.model = model;
+    void this.state.update(MODEL_KEY, model);
+    // The new model may not know the chosen effort.
+    const efforts = this.info?.models.find((m) => m.value === model)?.efforts;
+    if (this.effort && efforts && !efforts.includes(this.effort)) {
+      this.effort = '';
+      void this.state.update(EFFORT_KEY, '');
+    }
+    this.choose(model, 'set_model', { model });
+  }
+
+  private setEffort(effort: string): void {
+    if (effort === this.effort) return;
+    this.effort = effort;
+    void this.state.update(EFFORT_KEY, effort);
+    this.choose(effort, 'apply_flag_settings', { settings: { effortLevel: effort } });
+  }
+
+  /** Apply a choice to the running process. Back to "my settings" needs a new one, as with the mode. */
+  private choose(value: string, subtype: string, fields: object): void {
+    if (!value) this.restartWhenIdle = true;
+    else this.ask(subtype, fields, () => {});
+    this.askApplied();
+    this.postStatus();
+  }
+
+  private setMode(mode: ChatMode): void {
+    if (mode === this.mode) return;
+    this.mode = mode;
+    if (this.session) {
+      // Back to "my settings": only a new process reads them again. Until then ask, which is the careful choice.
+      this.restartWhenIdle ||= mode === 'settings';
+      this.modeRequest = this.session.setMode(mode === 'settings' ? 'ask' : mode);
+    }
+    this.postStatus();
+  }
+
+  // --- what Claude Code reports ---
+
+  private apply(events: ProtocolEvent[]): void {
+    for (const e of events) this.applyOne(e);
+    if (!events.length) return;
+    // The turn ended (and maybe the next one began): Stop has done its work.
+    if (this.stopTimer && !this.protocol.stopping) {
+      clearTimeout(this.stopTimer);
+      this.stopTimer = undefined;
+      this.stopped();
+    }
+    this.postStatus();
+  }
+
+  private applyOne(e: ProtocolEvent): void {
+    switch (e.type) {
+      case 'item':
+        this.putItem(e.item);
+        break;
+      case 'step':
+        this.flushDelayed(); // the text before a step belongs before it
+        this.posted.fire({ type: 'agentStep', step: e.step });
+        break;
+      case 'reply':
+        this.session?.write(e.message);
+        break;
+      case 'session':
+        this.resumeId = e.id;
+        this.confirmedId = true;
+        break;
+      case 'mode':
+        this.cliMode(e.mode);
+        break;
+      case 'response':
+        this.answered(e.id, e.error, e.data);
+        if (e.id !== this.modeRequest) break;
+        this.modeRequest = undefined;
+        if (e.error) {
+          this.restartWhenIdle = true;
+          this.notice('info', 'Claude Code did not switch the mode right away. It applies from your next message.');
+        }
+        break;
+      case 'turnStart':
+        if (e.prompt) this.record({ kind: 'prompt', prompt: e.prompt });
+        break;
+      case 'turnEnd':
+        this.record({ kind: 'stop' });
+        this.ask('get_context_usage', {}, (data) => {
+          this.context = parseContext(data);
+          this.postStatus();
+        });
+        break;
+      case 'toolStart':
+        this.record({ kind: 'tool', phase: 'pre', id: e.id, tool: e.tool, path: this.relative(e.abs), added: 0, removed: 0 });
+        break;
+      case 'toolEnd': {
+        if (!e.ok) break; // Claude Code calls PostToolUse only for tools that worked
+        const tool = { kind: 'tool' as const, id: e.id, tool: e.tool, path: this.relative(e.abs), added: e.added, removed: e.removed };
+        this.record({ ...tool, phase: 'pre', existed: e.existed });
+        this.record({ ...tool, phase: 'post' });
+        break;
+      }
+    }
+  }
+
+  private answered(id: string, error: string | undefined, data: unknown): void {
+    const done = this.asked.get(id);
+    this.asked.delete(id);
+    if (!error) done?.(data);
+  }
+
+  /** After a plan was approved, Claude Code leaves plan mode by itself. */
+  private cliMode(cli: string): void {
+    if (this.mode !== 'plan' || cli === 'plan' || this.modeRequest) return;
+    this.mode = cli === 'acceptEdits' ? 'acceptEdits' : cli === 'default' ? 'ask' : 'settings';
+  }
+
+  /** Cards, trail and replay read the change sets. With hooks installed, those already get everything. */
+  private record(event: RecordedEvent): void {
+    if (!this.hooked) this.flow.agent.applyEvent({ ...event, ts: Date.now(), session: CHANGE_SET_SESSION });
+  }
+
+  private relative(abs: string | undefined): string | undefined {
+    return abs && toWorkspaceRelative(abs, this.flow.agent.folder.uri.fsPath);
+  }
+
+  // --- to the webview ---
+
+  private status(): ChatStatus {
+    return { busy: this.protocol.busy, mode: this.mode, model: this.model, effort: this.effort, applied: this.applied, context: this.context };
+  }
+
+  private postStatus(): void {
+    const status = this.status();
+    const key = JSON.stringify(status);
+    if (key === this.lastStatus) return;
+    this.lastStatus = key;
+    this.flushDelayed();
+    this.posted.fire({ type: 'chatStatus', status });
+  }
+
+  private notice(level: 'info' | 'error', text: string): void {
+    this.putItem({ id: `notice-${randomUUID()}`, kind: 'notice', level, text });
+  }
+
+  private putItem(item: ChatItem): void {
+    // From the end: it is nearly always one of the last.
+    let at = this.items.length - 1;
+    while (at >= 0 && this.items[at].id !== item.id) at--;
+    if (at >= 0) this.items[at] = item;
+    else this.items.push(item);
+    if (this.items.length > MAX_ITEMS) this.items.splice(0, this.items.length - MAX_ITEMS);
+
+    if (this.delayed && this.delayed.id !== item.id) this.flushDelayed();
+    this.delayed = item;
+    if (item.kind === 'assistant' && item.streaming) this.streamTimer ??= setTimeout(() => this.flushDelayed(), STREAM_MS);
+    else this.flushDelayed();
+  }
+
+  private flushDelayed(): void {
+    if (this.streamTimer) clearTimeout(this.streamTimer);
+    this.streamTimer = undefined;
+    const item = this.delayed;
+    this.delayed = undefined;
+    if (item) this.posted.fire({ type: 'chatItem', item });
+  }
+
+  // --- files ---
+
+  private newProtocol(): Protocol {
+    return new Protocol(this.toolEnv(), `c${this.chats}-`);
+  }
+
+  private toolEnv(): ToolEnv {
+    return {
+      resolve: (p) => this.local(path.resolve(this.flow.agent.folder.uri.fsPath, p)),
+      fileKey: (abs) => {
+        const key = this.flow.keyFor(vscode.Uri.file(abs));
+        return key && !isExcluded(key.slice(key.indexOf('/') + 1)) ? key : undefined;
+      },
+      shortPath: (abs) => {
+        const key = this.flow.keyFor(vscode.Uri.file(abs));
+        if (key) return this.flow.roots().length > 1 ? key : key.slice(key.indexOf('/') + 1);
+        return abs.startsWith(homedir() + path.sep) ? `~${abs.slice(homedir().length)}` : abs;
+      },
+      exists: existsSync,
+      read: (abs) => {
+        try {
+          return statSync(abs).size > READ_MAX ? undefined : readFileSync(abs, 'utf8');
+        } catch {
+          return undefined;
+        }
+      },
+    };
+  }
+
+  /** Claude Code reports real paths; a project opened through a symbolic link has another one here. */
+  private local(abs: string): string {
+    if (this.realDirs.some((d) => abs.startsWith(d.dir + path.sep))) return abs;
+    const d = this.realDirs.find((r) => abs.startsWith(r.real + path.sep));
+    return d ? d.dir + abs.slice(d.real.length) : abs;
+  }
+
+  private clearTimers(): void {
+    for (const t of [this.stopTimer, this.idleTimer]) if (t) clearTimeout(t);
+    this.stopTimer = this.idleTimer = undefined;
+  }
+
+  dispose(): void {
+    this.endSession(true);
+    if (this.streamTimer) clearTimeout(this.streamTimer);
+    this.editor.dispose();
+    this.posted.dispose();
+  }
+}
+
+type RecordedEvent = DistributiveOmit<Parameters<FlowService['agent']['applyEvent']>[0], 'ts' | 'session'>;
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;

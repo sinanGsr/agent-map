@@ -11,7 +11,7 @@ body.vscode-light, body.vscode-high-contrast-light { --db: #0d8577; --be: #5b54d
 [hidden] { display: none !important; }
 html, body, #app { margin: 0; padding: 0; height: 100%; }
 body { background: var(--bg); color: var(--fg); font: 12px var(--vscode-font-family); overflow: hidden; }
-#app { display: grid; grid-template: auto 1fr auto / 1fr auto; }
+#app { display: grid; grid-template: auto minmax(0, 1fr) auto auto / 1fr auto; }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }
 :focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px; }
 small { color: var(--dim); font-size: 11px; }
@@ -159,9 +159,6 @@ body.vscode-light .card[data-badge]::after { color: #fff; }
 .card.now { animation: now 1.4s ease-in-out 12; }
 @keyframes now { 50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--ai) 45%, transparent); } }
 
-#agent { left: 0; top: 0; width: 22px; height: 22px; margin: -11px; border-radius: 50%; z-index: 2; pointer-events: none; transition: transform .38s cubic-bezier(.4, 0, .2, 1);
-  background: radial-gradient(circle at 35% 30%, #fff 0 12%, var(--ai) 45%); box-shadow: 0 0 0 5px color-mix(in srgb, var(--ai) 30%, transparent), 0 0 22px var(--ai); }
-
 /* what may break */
 .card[data-impact] { --s: var(--impact); border-color: var(--s); }
 .card[data-impact] .device { border-color: var(--s); }
@@ -197,7 +194,7 @@ body.vscode-light .card[data-badge]::after { color: #fff; }
 .dimmed .line.lit.up { animation-direction: reverse; }
 .moving .line.lit { animation-play-state: paused !important; }
 @keyframes flow { from { stroke-dashoffset: 12; } to { stroke-dashoffset: 0; } }
-@media (prefers-reduced-motion: reduce) { #agent { transition: none; } .dimmed .line.lit, .card.now { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .dimmed .line.lit, .card.now { animation: none; } }
 
 /* details */
 #details { width: 292px; overflow: auto; padding: 14px; border-left: 1px solid var(--line); background: var(--vscode-sideBar-background, var(--bg)); }

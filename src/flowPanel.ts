@@ -1,5 +1,6 @@
 // The Agent Map editor tab: database, backend and frontend as one diagram of how data flows.
 import * as vscode from 'vscode';
+import type { ChatService } from './chat/chatService';
 import type { FlowService } from './flowService';
 import type { FlowFromWebview, FlowToWebview } from './shared/flow';
 import type { FileState } from './shared/messages';
@@ -23,21 +24,21 @@ export class FlowPanel {
   /** Waiting to be shown until the webview has a graph. */
   private impactFile: string | undefined;
 
-  static show(context: vscode.ExtensionContext, service: FlowService): void {
-    if (FlowPanel.current) return FlowPanel.current.panel.reveal();
-    const panel = vscode.window.createWebviewPanel('agentMapFlow', 'Agent Map', vscode.ViewColumn.Beside, {
+  static show(context: vscode.ExtensionContext, service: FlowService, chat: ChatService, preserveFocus = false): void {
+    if (FlowPanel.current) return FlowPanel.current.panel.reveal(undefined, preserveFocus);
+    const panel = vscode.window.createWebviewPanel('agentMapFlow', 'Agent Map', { viewColumn: vscode.ViewColumn.Beside, preserveFocus }, {
       enableScripts: true,
       retainContextWhenHidden: false, // torn down when hidden: zero cost in the background
       localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'dist'), vscode.Uri.joinPath(context.extensionUri, 'resources')],
     });
-    FlowPanel.current = new FlowPanel(panel, context, service);
+    FlowPanel.current = new FlowPanel(panel, context, service, chat);
   }
 
   /** Open the map and show which screens and routes depend on a file. */
-  static showImpact(context: vscode.ExtensionContext, service: FlowService, uri: vscode.Uri): void {
+  static showImpact(context: vscode.ExtensionContext, service: FlowService, chat: ChatService, uri: vscode.Uri): void {
     const file = service.keyFor(uri);
     if (!file) return void vscode.window.showInformationMessage('Agent Map: this file is not part of the map.');
-    FlowPanel.show(context, service);
+    FlowPanel.show(context, service, chat);
     const p = FlowPanel.current!;
     p.impactFile = file;
     if (p.ready && !p.scanning) p.sendImpact(); // otherwise after the running scan
@@ -56,6 +57,7 @@ export class FlowPanel {
     private readonly panel: vscode.WebviewPanel,
     context: vscode.ExtensionContext,
     private readonly service: FlowService,
+    private readonly chat: ChatService,
   ) {
     panel.webview.html = html(panel.webview, context.extensionUri);
     service.watch();
@@ -64,6 +66,7 @@ export class FlowPanel {
       panel.onDidChangeViewState(() => {
         if (!panel.visible) this.ready = false; // it says 'ready' again when shown
       }),
+      chat.onDidPost((msg) => this.post(msg)),
       service.onDidChange(() => this.markStale()),
       service.agent.onDidChangeHidden(() => this.markStale()),
       service.agent.onDidChangeSets(() => {
@@ -81,6 +84,7 @@ export class FlowPanel {
       case 'ready':
         this.ready = true;
         this.blank = true;
+        for (const m of this.chat.snapshot()) this.post(m);
         this.markStale(); // a fresh webview has nothing
         break;
       case 'open': {
@@ -106,6 +110,9 @@ export class FlowPanel {
         break;
       case 'clearAi':
         void this.service.setAiLinks([]);
+        break;
+      default:
+        this.chat.handle(msg); // everything else is about the chat
         break;
     }
   }
@@ -182,7 +189,7 @@ export class FlowPanel {
 
 function html(webview: vscode.Webview, extensionUri: vscode.Uri): string {
   const script = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'dist', 'flow.js'));
-  const style = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'resources', 'flow.css'));
+  const styles = ['flow.css', 'chat.css', 'agent.css'].map((f) => webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'resources', f)));
   const nonce = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
   // style-src needs 'unsafe-inline' for element.style, which positions the cards.
   return /* html */ `<!DOCTYPE html>
@@ -190,9 +197,9 @@ function html(webview: vscode.Webview, extensionUri: vscode.Uri): string {
 <head>
 <meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy"
-  content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';">
+  content="default-src 'none'; img-src data:; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<link rel="stylesheet" href="${style}">
+${styles.map((s) => `<link rel="stylesheet" href="${s}">`).join('\n')}
 </head>
 <body>
   <div id="app"></div>

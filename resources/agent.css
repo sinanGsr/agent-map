@@ -1,0 +1,39 @@
+/* The "AI agent" cursor and its popups (webview/flow/agentCursor.ts). Above the map, below the buttons. */
+#agent { position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: 1; opacity: 1; transition: opacity .35s; --on-ai: #1b1024; }
+body.vscode-light #agent, body.vscode-high-contrast-light #agent { --on-ai: #fff; }
+#agent.gone { opacity: 0; }
+#agent .onmap { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+#agent .ring { position: absolute; border: 1.5px solid var(--ai); border-radius: 6px; box-shadow: 0 0 0 2px color-mix(in srgb, var(--ai) 35%, transparent); }
+
+#agent .pointer { position: absolute; left: 0; top: 0; width: 0; height: 0; }
+/* the tip of the arrow is the point it stands for */
+#agent .body { position: absolute; left: -2px; top: -2px; transform-origin: 2px 2px; }
+#agent .arrow { display: block; width: 22px; height: 24px; overflow: visible; filter: drop-shadow(0 1px 2px #0006); }
+#agent .arrow path { fill: var(--ai); stroke: var(--bg); stroke-width: 1.6; stroke-linejoin: round; }
+#agent .name { position: absolute; left: 15px; top: 19px; padding: 2px 9px; border-radius: 4px 11px 11px 11px; white-space: nowrap; font-weight: 600; font-size: 11.5px; line-height: 17px;
+  color: var(--on-ai); background: var(--ai); border: 1px solid var(--vscode-contrastBorder, transparent); box-shadow: 0 2px 6px #0004; }
+#agent .left .name { left: auto; right: -4px; border-radius: 11px 4px 11px 11px; }
+#agent.waiting .name { color: #1d1500; background: #ffd24a; }
+#agent.waiting .arrow path { fill: #ffd24a; }
+
+/* popups: the newest next to the pointer, older ones above it */
+#agent .chips { position: absolute; left: 14px; bottom: 6px; width: 0; height: 24px; }
+#agent .chip { --up: 0px; position: absolute; left: 0; bottom: 0; padding: 3px 10px; border-radius: 12px; white-space: nowrap; font-size: 11.5px; line-height: 16px; color: var(--fg);
+  background: var(--vscode-editorWidget-background, var(--bg)); border: 1px solid var(--vscode-contrastBorder, color-mix(in srgb, var(--ai) 55%, transparent)); box-shadow: 0 3px 10px #0004;
+  transform: translateY(var(--up)); transition: transform .25s ease-out, opacity .25s; }
+#agent .chip b { font-weight: 600; }
+#agent .chip.good { border-color: var(--created); }
+#agent .chip.bad { border-color: var(--deleted); }
+#agent .chip.ask { border-color: #ffd24a; }
+#agent .left .chips { left: -8px; }
+#agent .left .chip { left: auto; right: 0; }
+/* no room above: the popups go below the name tag, older ones further down */
+#agent .low .chips { bottom: auto; top: 46px; }
+#agent .low .chip { transform: translateY(calc(var(--up) * -1)); }
+#agent .ripple { position: absolute; left: -26px; top: -26px; width: 52px; height: 52px; border-radius: 50%; border: 3px solid var(--ai); background: color-mix(in srgb, var(--ai) 25%, transparent); }
+
+#follow { position: absolute; right: 14px; bottom: 50px; z-index: 2; padding: 4px 11px; border: 1px solid var(--line); border-radius: 7px; background: var(--vscode-editorWidget-background, var(--bg)); box-shadow: 0 2px 8px #0003; }
+#follow::before { content: ''; display: inline-block; width: 7px; height: 7px; margin-right: 7px; border-radius: 50%; border: 1px solid var(--ai); vertical-align: 1px; }
+#follow[aria-pressed=true]::before { background: var(--ai); }
+#follow:hover { background: var(--vscode-toolbar-hoverBackground, var(--surface)); }
+@media (prefers-reduced-motion: reduce) { #agent .chip { transition: opacity .25s; } }

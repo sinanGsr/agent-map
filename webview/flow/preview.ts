@@ -9,16 +9,19 @@ const ROOM = { phone: 186, browser: 116 };
 
 export function preview(n: FlowNode): HTMLElement {
   const device = n.device ?? 'browser';
-  const items: WireItem[] = [];
+  const items: HTMLElement[] = [];
   let left = ROOM[device];
-  for (const item of n.wire ?? []) {
+  for (const [i, item] of (n.wire ?? []).entries()) {
     if (HEIGHT[item.kind] > left) continue;
     left -= HEIGHT[item.kind];
-    items.push(item);
+    const el = piece(item);
+    // Some pieces are left out, so the agent's cursor cannot find one by counting.
+    el.dataset.index = String(i);
+    items.push(el);
   }
   return h('span', { class: `device ${device}`, 'aria-hidden': 'true' },
     device === 'phone' ? h('span', { class: 'notch' }) : h('span', { class: 'chrome' }, h('i'), h('i'), h('i'), h('u', {}, n.sub.startsWith('/') ? n.sub : '')),
-    h('span', { class: `ui${items.length ? '' : ' unknown'}` }, ...(items.length ? items.map(piece) : [h('i'), h('i'), h('i')])));
+    h('span', { class: `ui${items.length ? '' : ' unknown'}` }, ...(items.length ? items : [h('i'), h('i'), h('i')])));
 }
 
 /** The same, but tiny and without words: for a box that stands for many screens. */

@@ -69,6 +69,8 @@ describe('isExcluded', () => {
     expect(isExcluded('node_modules/x/index.js')).toBe(true);
     expect(isExcluded('packages/a/node_modules/x.js')).toBe(true);
     expect(isExcluded('yarn.lock')).toBe(true);
+    expect(isExcluded('pages/login.tsx.tmp.9384.131831fa4c6f')).toBe(true);
+    expect(isExcluded('pages/notes.tmp.tsx')).toBe(false);
     expect(isExcluded('.claude/agent-map/events.jsonl')).toBe(true);
     expect(isExcluded('.claude/settings.json')).toBe(false);
     expect(isExcluded('lib/build_helpers.dart')).toBe(false);

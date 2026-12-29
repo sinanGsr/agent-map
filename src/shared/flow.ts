@@ -1,5 +1,6 @@
 // The flow map: what the analyzer produces, and the messages between the flow panel and its webview.
 // Keep this file free of runtime imports so both sides can use it.
+import type { ChatFromWebview, ChatToWebview } from './chat';
 import type { FileState, TrailStep } from './messages';
 
 export type Lane = 'db' | 'be' | 'fe';
@@ -110,7 +111,8 @@ export type FlowToWebview =
   | { type: 'impactFile'; file: string }
   | { type: 'busy'; text: string | null }
   /** The scan failed. Cleared by the next graph. */
-  | { type: 'failed' };
+  | { type: 'failed' }
+  | ChatToWebview;
 
 export type FlowFromWebview =
   | { type: 'ready' }
@@ -119,4 +121,5 @@ export type FlowFromWebview =
   | { type: 'connectAi' }
   | { type: 'installHooks' }
   | { type: 'refresh' }
-  | { type: 'clearAi' };
+  | { type: 'clearAi' }
+  | ChatFromWebview;

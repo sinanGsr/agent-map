@@ -3,6 +3,10 @@
 import type { FlowEdge, FlowFromWebview, FlowGraph, FlowNode, FlowToWebview, Lane } from '../../src/shared/flow';
 import type { FileState } from '../../src/shared/messages';
 import { activityUpTo } from '../replay';
+import { createAgent } from './agent';
+import { nodesTouched, sharedBy } from './agentTarget';
+import { asStep } from './agentTrail';
+import { createChat, type ChatSaved } from './chat';
 import { fill, h, type Child } from './dom';
 import { affected, impactOf, nodesOfFile, type Impact } from './impact';
 import { preview, thumbnail } from './preview';
@@ -21,6 +25,9 @@ interface Saved {
   nav?: boolean;
   /** Draw every line even when zoomed out. */
   lines?: boolean;
+  chat?: ChatSaved;
+  /** The map moves along with the AI agent. */
+  follow?: boolean;
 }
 declare function acquireVsCodeApi(): { postMessage(m: FlowFromWebview): void; getState(): Saved | undefined; setState(s: Saved): void };
 
@@ -46,7 +53,6 @@ const aiBtn = h('button', { onclick: () => vscode.postMessage({ type: 'connectAi
 const view = h('main', { id: 'view' });
 const world = h('div', { id: 'world' });
 const player = h('div', { id: 'player' });
-const agentDot = h('div', { id: 'agent', hidden: true, 'aria-hidden': 'true' });
 const details = h('aside', { id: 'details', hidden: true, 'aria-label': 'Details' });
 const status = h('footer', { id: 'status', role: 'status' });
 const nothing = h('div', { id: 'nothing', hidden: true });
@@ -71,10 +77,16 @@ view.append(world, nothing, player, help, h('div', { id: 'zoom' },
   h('button', { title: 'Zoom out', 'aria-label': 'Zoom out', onclick: () => zoomBy(1 / 1.3) }, '−'),
   h('button', { title: 'Zoom in', 'aria-label': 'Zoom in', onclick: () => zoomBy(1.3) }, '+'),
   h('button', { title: 'Back to the first view (R)', onclick: () => reset() }, 'Reset view'), helpBtn));
+const chat = createChat({
+  post: (m) => vscode.postMessage(m),
+  open: (file) => vscode.postMessage({ type: 'open', file, line: 1 }),
+  saved: vscode.getState()?.chat ?? {},
+  save: (state) => vscode.setState({ ...vscode.getState(), chat: state }),
+});
 document.getElementById('app')!.append(
   h('header', { id: 'bar' }, crumbs, h('div', { id: 'find' }, search, results), allBtn, linesBtn, navBtn,
     h('button', { onclick: () => vscode.postMessage({ type: 'linkFolder' }), title: 'Backend or frontend in another folder? Add it to the map' }, 'Add folder'), aiBtn),
-  view, details, status,
+  view, details, status, chat.el,
 );
 
 // ---------- state ----------
@@ -111,7 +123,21 @@ let fitZoom = 1;
 /** Whether this scene has a simplified set of lines at all. */
 let hasMain = false;
 
-const save = () => vscode.setState({ focus, all: showAll, nav: showNav, lines: allLines });
+const save = () => vscode.setState({ ...vscode.getState(), focus, all: showAll, nav: showNav, lines: allLines });
+const agent = createAgent({
+  view,
+  graph: () => graph,
+  scene: () => scene,
+  nodeOf: (id) => nodeOf(id),
+  cardOf: (id) => cardOf(id),
+  cardEl: (id) => cardEls.get(id),
+  camera: () => camera,
+  setCamera: (c) => { camera = c; move(); },
+  live: () => { pause(); replayAt = null; drawActivity(); },
+  follow: saved.follow ?? true,
+  saveFollow: (follow) => vscode.setState({ ...vscode.getState(), follow }),
+});
+view.append(...agent.layers);
 const nodeOf = (id: string) => nodesById.get(id);
 /** The card a node is drawn on: its own, or the box it is folded into. */
 const cardOf = (id: string) => cardsByNode.get(id);
@@ -172,7 +198,6 @@ function render(refit: boolean): void {
     Object.assign(name.style, { left: `${b.x + 18}px`, top: `${b.y}px` });
     world.append(name);
   }
-  world.append(agentDot);
   sizeTitles();
   drawLines();
   if (impactFor) impact = computeImpact();
@@ -182,6 +207,7 @@ function render(refit: boolean): void {
   drawDetails();
   drawBar(fold);
   if (refit) fit();
+  agent.rendered();
 }
 
 function exactly(g: FlowGraph, ids: string[]): FlowGraph {
@@ -307,7 +333,7 @@ function lineDetail(): void {
 
 let inv = 1;
 function sizeTitles(): void {
-  for (const el of world.querySelectorAll<HTMLElement>('h2, .boxhead, #agent')) el.style.setProperty('--inv', String(inv));
+  for (const el of world.querySelectorAll<HTMLElement>('h2, .boxhead')) el.style.setProperty('--inv', String(inv));
 }
 
 function defs(): SVGElement {
@@ -437,24 +463,6 @@ function drawDetails(): void {
   );
 }
 
-/** A file used by more nodes than this is shared plumbing: an edit there says nothing about one screen. */
-const MAX_OWNERS = 6;
-
-/** The cards an agent step belongs to. */
-function nodesTouched(file: string): string[] {
-  const own = graph!.nodes.filter((n) => n.file === file && n.kind !== 'table').map((n) => n.id);
-  // A route file holds many routes: owners knows which node depends on what, the file itself does not.
-  if (own.length === 1) return own;
-  const owners = (graph!.owners[file] ?? []).map((i) => graph!.ownerIds[i]).filter((id) => nodeOf(id));
-  return owners.length && owners.length <= MAX_OWNERS ? owners : own;
-}
-
-/** Routes and screens running a shared file. Too many to color, but an edit there matters most: say it in words. */
-function sharedBy(file: string): number {
-  if (nodesTouched(file).length) return 0;
-  return new Set((graph!.owners[file] ?? []).map((i) => graph!.ownerIds[i]).filter((id) => nodeOf(id))).size;
-}
-
 /** What the agent touched so far (or up to the replayed step), and the impact, on the cards. */
 function drawActivity(): void {
   if (!graph) return;
@@ -465,12 +473,12 @@ function drawActivity(): void {
 
   const state = new Map<string, FileState>();
   for (const [file, s] of Object.entries(files)) {
-    for (const id of nodesTouched(file)) {
+    for (const id of nodesTouched(graph!, file)) {
       const prev = state.get(id);
       if (!prev || STATE_RANK[s] > STATE_RANK[prev]) state.set(id, s);
     }
   }
-  const now = new Set(current ? nodesTouched(current) : []);
+  const now = new Set(current ? nodesTouched(graph!, current) : []);
   for (const c of scene?.cards ?? []) {
     const el = cardEls.get(c.id)!;
     const ids = c.members ? c.members.map((n) => n.id) : [c.id];
@@ -486,32 +494,14 @@ function drawActivity(): void {
     set(el, 'impact', source ? 'source' : hit ? 'hit' : undefined);
     set(el, 'badge', source ? 'change here' : hit ? (c.members ? `${hit} of ${ids.length} may be affected` : 'may be affected') : states[0]);
   }
-  moveAgent([...now]);
+  if (replayAt === null) agent.endReplay();
+  else agent.replay(at, steps[at - 1] ? asStep(steps[at - 1]) : null);
   drawPlayer();
 }
 
 function set(el: HTMLElement, key: string, value: string | undefined): void {
   if (value) el.dataset[key] = value;
   else delete el.dataset[key];
-}
-
-/** The violet dot sits on the card of the current step and glides to the next one. */
-function moveAgent(ids: string[]): void {
-  const card = ids.map(cardOf).find(Boolean);
-  // A step in a file that is on no card (a README, a config): stay where it was, the caption tells.
-  if (!card) {
-    if (replayAt === null || replayAt === 0) agentDot.hidden = true;
-    return;
-  }
-  // On the left edge: next to the content, not on it.
-  const x = card.x - 2;
-  const y = card.y + card.h / 2;
-  if (agentDot.hidden) agentDot.style.transition = 'none'; // first appearance: no flight from the corner
-  agentDot.hidden = false;
-  agentDot.style.transform = `translate(${x}px, ${y}px) scale(var(--inv))`;
-  void agentDot.offsetWidth;
-  agentDot.style.transition = '';
-  if (replayAt !== null) reveal(card.id);
 }
 
 // ---------- replay ----------
@@ -529,8 +519,8 @@ function drawPlayer(): void {
   }
   const at = replayAt ?? steps.length;
   const step = steps[at - 1];
-  const names = step ? [...new Set(nodesTouched(step.path).map((id) => nodeOf(id)!.label))] : [];
-  const shared = step ? sharedBy(step.path) : 0;
+  const names = step ? [...new Set(nodesTouched(graph!, step.path).map((id) => nodeOf(id)!.label))] : [];
+  const shared = step ? sharedBy(graph!, step.path) : 0;
   // Keep the slider itself: replacing it would end a drag.
   if (!player.contains(scrub)) fill(player, playBtn, scrub, caption);
   playBtn.textContent = playTimer === undefined ? '▶' : '❚❚';
@@ -573,7 +563,10 @@ function play(): void {
   const every = Math.max(450, Math.min(1100, 25_000 / total));
   playTimer = window.setInterval(() => {
     replayAt = Math.min((replayAt ?? 0) + 1, activity.trail.length);
-    if (replayAt >= activity.trail.length) pause(); // stays on the last step
+    if (replayAt >= activity.trail.length) {
+      pause(); // stays on the last step
+      if (agent.busy()) replayAt = null; // but not while there is something new to see
+    }
     drawActivity();
   }, every);
   drawActivity();
@@ -661,6 +654,7 @@ function showOnMap(id: string): void {
 
 function select(id: string | null): void {
   selected = id;
+  if (id) agent.hold(); // the user is looking at something
   if (id && impactFor) {
     impactFor = impact = null;
     drawActivity();
@@ -686,6 +680,7 @@ function reveal(id: string): void {
 }
 
 function setFocus(next: Focus | null): void {
+  agent.hold();
   focus = next;
   selected = next?.seeds.length === 1 ? next.seeds[0] : null;
   save();
@@ -694,6 +689,7 @@ function setFocus(next: Focus | null): void {
 
 /** Exactly what the map looked like when it was first opened. */
 function reset(): void {
+  agent.hold();
   pause();
   replayAt = null;
   impactFor = impact = null;
@@ -716,6 +712,9 @@ function toggleAll(): void {
 
 // ---------- camera ----------
 
+/** Where fit() put the camera: tells whether the user (or the agent) has moved the map since. */
+let fitted: typeof camera | null = null;
+
 let frame = 0;
 /** Input can arrive several times per frame; the map moves once. */
 function apply(): void {
@@ -723,6 +722,7 @@ function apply(): void {
     frame = 0;
     world.style.transform = `translate(${camera.x}px, ${camera.y}px) scale(${camera.z})`;
     lineDetail();
+    agent.sync();
   });
 }
 
@@ -761,11 +761,13 @@ function fit(): void {
   fitZoom = z;
   // Rows are centered, so on a map wider than the view the middle has cards and the left corner may not.
   camera = { z, x: (w - scene.w * z) / 2, y: Math.max(30, (hgt - scene.h * z) / 2) };
+  fitted = { ...camera };
   apply();
 }
 
 /** Zoom, keeping the given point of the view in place. */
 function zoomBy(factor: number, px = view.clientWidth / 2, py = view.clientHeight / 2): void {
+  agent.hold();
   const z = Math.max(0.15, Math.min(3, camera.z * factor));
   camera = { z, x: px - ((px - camera.x) * z) / camera.z, y: py - ((py - camera.y) * z) / camera.z };
   move();
@@ -779,6 +781,7 @@ view.addEventListener('wheel', (e) => {
     zoomBy(Math.exp(-e.deltaY * 0.008), e.clientX - r.left, e.clientY - r.top);
     return;
   } else {
+    agent.hold();
     camera.x -= e.deltaX;
     camera.y -= e.deltaY;
   }
@@ -793,6 +796,7 @@ window.addEventListener('pointermove', (e) => {
   if (!drag) return;
   if (!drag.moved && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 4) return;
   view.classList.add('dragging');
+  agent.hold();
   camera.x += e.clientX - drag.x;
   camera.y += e.clientY - drag.y;
   drag = { x: e.clientX, y: e.clientY, moved: true };
@@ -805,14 +809,18 @@ window.addEventListener('pointerup', () => {
 });
 
 window.addEventListener('keydown', (e) => {
-  if (e.target === search) return;
+  // Typing in the chat must not zoom, replay or reset the map.
+  if (e.target === search || chat.el.contains(e.target as Node)) return;
   if (e.key === 'Escape' && !help.hidden) return toggleHelp(false);
   if (e.key === '?') return toggleHelp();
   if (e.key === ' ' && !(e.target as Element).closest?.('button, [role=button], input')) {
     e.preventDefault();
     play();
   } else if (e.key === 'Escape') impactFor && !focus?.only ? showImpact(null) : selected && !(focus?.seeds.length === 1) ? select(null) : focus && setFocus(null);
-  else if (e.key === 'f' && !e.metaKey && !e.ctrlKey) fit();
+  else if (e.key === 'f' && !e.metaKey && !e.ctrlKey) {
+    agent.hold();
+    fit();
+  }
   else if (e.key === 'r' && !e.metaKey && !e.ctrlKey) reset();
   else if (e.key === '+' || e.key === '=') zoomBy(1.3);
   else if (e.key === '-') zoomBy(1 / 1.3);
@@ -889,6 +897,7 @@ window.addEventListener('message', (event: MessageEvent<FlowToWebview>) => {
         drawDetails();
       }
       drawActivity();
+      agent.onActivity(msg);
       drawStatus();
       break;
     }
@@ -904,6 +913,10 @@ window.addEventListener('message', (event: MessageEvent<FlowToWebview>) => {
       aiBtn.disabled = !!busy;
       drawStatus();
       break;
+    default: // everything else is about the chat
+      chat.onMessage(msg);
+      agent.onChat(msg);
+      break;
   }
 });
 
@@ -913,6 +926,20 @@ window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);
   resizeTimer = window.setTimeout(() => render(true), 120);
 });
+
+// The chat opening or growing takes height from the map. Fit it again, unless it was moved since:
+// then the user is looking at something, and it must stay where it is.
+let viewHeight = 0;
+let heightTimer: number | undefined;
+new ResizeObserver(() => {
+  const next = view.clientHeight;
+  if (next === viewHeight) return; // the details panel changes only the width
+  viewHeight = next;
+  clearTimeout(heightTimer);
+  heightTimer = window.setTimeout(() => {
+    if (fitted && fitted.x === camera.x && fitted.y === camera.y && fitted.z === camera.z) fit();
+  }, 80);
+}).observe(view);
 
 status.append('Reading the code…');
 vscode.postMessage({ type: 'ready' });

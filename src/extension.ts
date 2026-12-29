@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { AgentService } from './agentService';
+import { ChatService } from './chat/chatService';
 import { FlowPanel } from './flowPanel';
 import { FlowService } from './flowService';
 import { MapPanel } from './mapPanel';
@@ -7,7 +8,7 @@ import { installHooks, removeHooks } from './sources/hooks/installHooks';
 import { registerChangeSetsView } from './views/changeSetsView';
 import { registerHiddenCommands } from './views/hiddenCommands';
 
-// Activated lazily: only when one of our commands runs or the Agent Map sidebar is opened.
+// Activated after the editor has finished starting (onStartupFinished), so it does not slow that down.
 export function activate(context: vscode.ExtensionContext): void {
   const folder = vscode.workspace.workspaceFolders?.[0];
   // Cheap to construct: it only sets up watchers and reads the tail of the event log (async).
@@ -15,19 +16,21 @@ export function activate(context: vscode.ExtensionContext): void {
   if (service) context.subscriptions.push(service, registerChangeSetsView(service), registerHiddenCommands(service));
 
   const flow = service && new FlowService(context, service);
-  if (flow) context.subscriptions.push(flow);
+  // Outlives the panel, which is torn down when hidden. Starts Claude Code only on the first message.
+  const chat = flow && new ChatService(context.workspaceState, flow);
+  if (flow && chat) context.subscriptions.push(flow, chat);
 
   const needFolder = () => void vscode.window.showInformationMessage('Agent Map: open a folder first.');
 
   context.subscriptions.push(
     vscode.commands.registerCommand('agentMap.open', () =>
-      flow ? FlowPanel.show(context, flow) : needFolder(),
+      flow && chat ? FlowPanel.show(context, flow, chat) : needFolder(),
     ),
     vscode.commands.registerCommand('agentMap.impact', (uri?: vscode.Uri) => {
       const target = uri ?? vscode.window.activeTextEditor?.document.uri;
-      if (!flow) return needFolder();
+      if (!flow || !chat) return needFolder();
       if (!target) return void vscode.window.showInformationMessage('Agent Map: open a file first.');
-      FlowPanel.showImpact(context, flow, target);
+      FlowPanel.showImpact(context, flow, chat, target);
     }),
     // The earlier 3D constellation / 2D floor. Kept as a separate view.
     vscode.commands.registerCommand('agentMap.open3d', () =>
@@ -41,9 +44,14 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('agentMap.removeHooks', () => removeHooks(context).finally(() => FlowPanel.recordingChanged())),
     vscode.commands.registerCommand('agentMap.selectChangeSet', (id: string) => {
       service?.select(id);
-      if (flow) FlowPanel.show(context, flow); // the click promises to show it
+      if (flow && chat) FlowPanel.show(context, flow, chat); // the click promises to show it
     }),
   );
+
+  // The map is there by default. The keyboard stays where it is: nobody asked for this tab just now.
+  if (flow && chat && vscode.workspace.getConfiguration('agentMap').get('openOnStartup', true)) {
+    FlowPanel.show(context, flow, chat, true);
+  }
 }
 
 export function deactivate(): void {}

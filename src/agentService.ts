@@ -3,7 +3,7 @@
 // Lives from activation until VS Code closes; the map panel and the sidebar only read from it.
 import * as vscode from 'vscode';
 import { ChangeSetStore, summarize, type ChangeSet } from './model/changeSets';
-import { parseEventLine, toWorkspaceRelative } from './model/events';
+import { parseEventLine, toWorkspaceRelative, type AgentEvent } from './model/events';
 import { isExcluded } from './model/exclude';
 import { EventsFollower } from './sources/eventsFollower';
 import { FileIndex } from './sources/fileIndex';
@@ -121,6 +121,11 @@ export class AgentService implements vscode.Disposable {
       if (event && this.store.apply(event)) changed = true;
     }
     if (changed) this.setsChanged.fire();
+  }
+
+  /** What the chat saw itself. Only for conversations the hooks do not report, or every step would count twice. */
+  applyEvent(event: AgentEvent): void {
+    if (this.store.apply(event)) this.setsChanged.fire();
   }
 
   private onFs(kind: FsKind, uri: vscode.Uri): void {

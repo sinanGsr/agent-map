@@ -1,0 +1,243 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ChatToWebview } from '../src/shared/chat';
+
+const fake = vi.hoisted(() => ({ sessions: [] as any[], hooked: false, trusted: true, answer: 'Start Claude Code' as string | undefined, asked: [] as string[] }));
+
+vi.mock('vscode', () => ({
+  EventEmitter: class {
+    private on: ((x: unknown) => void)[] = [];
+    event = (f: (x: unknown) => void) => (this.on.push(f), { dispose() {} });
+    fire(x: unknown) { this.on.forEach((f) => f(x)); }
+    dispose() {}
+  },
+  Uri: { file: (fsPath: string) => ({ fsPath }) },
+  workspace: { get isTrusted() { return fake.trusted; } },
+  window: { onDidChangeActiveTextEditor: () => ({ dispose() {} }), onDidChangeTextEditorSelection: () => ({ dispose() {} }), showWarningMessage: async (_: string, o: { detail: string }) => (fake.asked.push(o.detail), fake.answer) },
+}));
+vi.mock('../src/sources/hooks/installHooks', () => ({ hooksIn: async () => (fake.hooked ? 'x' : undefined) }));
+vi.mock('../src/chat/session', () => ({
+  ChatSession: class {
+    said: string[] = [];
+    ended: string | undefined;
+    say = (id: string, text: string) => this.said.push(text) && (this.lastId = id);
+    lastId = '';
+    write = vi.fn();
+    interrupt = vi.fn();
+    setMode = vi.fn(() => 'mode-1');
+    asked: { id: string; subtype: string; fields: any }[] = [];
+    control = (subtype: string, fields: object) => {
+      const id = `q${this.asked.length}`;
+      this.asked.push({ id, subtype, fields });
+      return id;
+    };
+    reply(subtype: string, response: object) {
+      const q = this.asked.filter((a) => a.subtype === subtype).at(-1)!;
+      this.feed({ type: 'control_response', response: { subtype: 'success', request_id: q.id, response } });
+    }
+    end = (now = false) => void (this.ended = now ? 'now' : 'idle');
+    constructor(public o: any) { fake.sessions.push(this); }
+    feed(...lines: object[]) { lines.forEach((l) => this.o.onLine(JSON.stringify(l))); }
+  },
+}));
+
+import { ChatService } from '../src/chat/chatService';
+
+function setup() {
+  const store = new Map<string, unknown>();
+  const events: any[] = [];
+  const roots = [{ key: 'app', dir: '/app' }, { key: 'api', dir: '/api' }];
+  const flow = {
+    agent: { folder: { uri: { fsPath: '/app' } }, applyEvent: (e: unknown) => events.push(e) },
+    roots: () => roots,
+    keyFor: ({ fsPath }: { fsPath: string }) => (fsPath.startsWith('/app/') ? fsPath.slice(1) : undefined),
+  };
+  const state = { get: (k: string, d: unknown) => store.get(k) ?? d, update: async (k: string, v: unknown) => void store.set(k, v) };
+  const chat = new ChatService(state as any, flow as any);
+  const posts: ChatToWebview[] = [];
+  chat.onDidPost((m) => posts.push(m));
+  const send = async (text: string) => {
+    chat.handle({ type: 'chatSend', text });
+    await vi.advanceTimersByTimeAsync(0);
+  };
+  const texts = () => (chat.snapshot()[0] as any).items.map((i: any) => i.text ?? i.kind);
+  const status = () => (chat.snapshot()[0] as any).status;
+  return { chat, events, posts, send, texts, status, roots };
+}
+
+const init = { type: 'system', subtype: 'init', session_id: 's1' };
+const result = { type: 'result', subtype: 'success', result: '' };
+
+describe('ChatService', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    Object.assign(fake, { sessions: [], hooked: false, trusted: true, answer: 'Start Claude Code', asked: [] });
+  });
+  afterEach(() => void vi.useRealTimers());
+
+  it('asks once, naming the folders, and passes the text on unchanged', async () => {
+    const t = setup();
+    await t.send('  make it blue ');
+    await t.send('and bold');
+    expect(fake.asked).toHaveLength(1);
+    expect(fake.asked[0]).toContain('/app');
+    expect(fake.asked[0]).toContain('/api');
+    expect(fake.sessions).toHaveLength(1);
+    expect(fake.sessions[0].said).toEqual(['  make it blue ', 'and bold']);
+    expect(t.status().busy).toBe(true);
+    expect(t.chat.snapshot()[1]).toMatchObject({ type: 'agentStep', step: { action: 'think' } });
+  });
+
+  it('starts nothing without consent or trust, and keeps the text', async () => {
+    const t = setup();
+    fake.answer = undefined;
+    await t.send('secret plan');
+    fake.trusted = false;
+    await t.send('other plan');
+    expect(fake.sessions).toHaveLength(0);
+    expect(t.texts()[0]).toContain('secret plan');
+    expect(t.texts()[1]).toContain('other plan');
+  });
+
+  it('feeds the change sets itself only when the hooks do not', async () => {
+    const t = setup();
+    await t.send('x');
+    const edit = { type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Edit', input: { file_path: '/app/a.ts', old_string: 'a', new_string: 'b' } }] } };
+    const ok = { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1' }] } };
+    fake.sessions[0].feed(init, edit, ok, result);
+    expect(t.events.map((e) => e.phase ?? e.kind)).toEqual(['prompt', 'pre', 'pre', 'post', 'stop']);
+    expect(t.events[3]).toMatchObject({ path: 'a.ts', added: 1, removed: 1 });
+
+    t.events.length = 0;
+    fake.hooked = true; // turned on: a new process continues the conversation, and its hooks report
+    await t.send('y');
+    expect(fake.sessions).toHaveLength(2);
+    expect(fake.sessions[1].o.resume).toBe('s1');
+    fake.sessions[1].feed(init, edit, ok, result);
+    expect(t.events).toEqual([]);
+  });
+
+  it('kills a turn that does not stop, and continues the conversation afterwards', async () => {
+    const t = setup();
+    await t.send('x');
+    fake.sessions[0].feed(init);
+    t.chat.handle({ type: 'chatStop' });
+    expect(fake.sessions[0].interrupt).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(3100);
+    expect(fake.sessions[0].ended).toBe('now');
+    expect(t.status().busy).toBe(false);
+    expect(t.texts().at(-1)).toContain('Stopped.');
+    await t.send('y');
+    expect(fake.sessions[1].o.resume).toBe('s1');
+  });
+
+  it('does not kill the next turn when the interrupt worked', async () => {
+    const t = setup();
+    await t.send('x');
+    fake.sessions[0].feed({ type: 'command_lifecycle', command_uuid: fake.sessions[0].lastId, state: 'started' }, init);
+    t.chat.handle({ type: 'chatStop' });
+    fake.sessions[0].feed({ ...result, subtype: 'error_during_execution', is_error: true });
+    await t.send('y');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(fake.sessions).toHaveLength(1);
+    expect(fake.sessions[0].ended).toBeUndefined();
+    expect(t.texts().filter((x: string) => x === 'Stopped.')).toHaveLength(1);
+  });
+
+  it('ends an idle process and resumes', async () => {
+    const t = setup();
+    await t.send('x');
+    fake.sessions[0].feed(init, result);
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 10);
+    expect(fake.sessions[0].ended).toBe('idle');
+    expect(vi.getTimerCount()).toBe(0);
+    await t.send('y');
+    expect(fake.sessions[1].o.resume).toBe('s1');
+  });
+
+  it('starts over with "new chat"', async () => {
+    const t = setup();
+    await t.send('x');
+    fake.sessions[0].feed(init);
+    t.chat.handle({ type: 'chatNew' });
+    expect(fake.sessions[0].ended).toBe('now');
+    expect(t.chat.snapshot()[0]).toMatchObject({ type: 'chat', items: [], status: { busy: false, mode: 'settings' } });
+    await t.send('y');
+    expect(fake.sessions[1].o.resume).toBeUndefined();
+  });
+
+  it('switches the mode live, and restarts to get back to the settings', async () => {
+    const t = setup();
+    await t.send('x');
+    const s = fake.sessions[0];
+    s.feed(init);
+    t.chat.handle({ type: 'chatMode', mode: 'plan' });
+    expect(s.setMode).toHaveBeenLastCalledWith('plan');
+    s.feed({ type: 'control_response', response: { subtype: 'success', request_id: 'mode-1' } });
+    s.feed({ type: 'system', subtype: 'status', permissionMode: 'default' }); // plan approved
+    expect(t.status().mode).toBe('ask');
+    t.chat.handle({ type: 'chatMode', mode: 'settings' });
+    expect(s.setMode).toHaveBeenLastCalledWith('ask');
+    s.feed(result);
+    await t.send('y');
+    expect(fake.sessions[1].o).toMatchObject({ mode: 'settings', resume: 's1' });
+  });
+
+  it('offers what Claude Code reports, and applies model and effort live', async () => {
+    const t = setup();
+    t.chat.handle({ type: 'chatInfo' });
+    await vi.advanceTimersByTimeAsync(0);
+    const s = fake.sessions[0];
+    expect(s.said).toEqual([]); // no message, no tokens
+    s.reply('initialize', { models: [{ value: 'opus', resolvedModel: 'o-1', displayName: 'Opus', supportsEffort: true, supportedEffortLevels: ['low', 'max'] }, { value: 'mini', displayName: 'Mini' }], commands: [{ name: 'compact', description: 'd' }] });
+    s.reply('get_settings', { applied: { model: 'o-1', effort: 'low' } });
+    expect(t.chat.snapshot().find((m) => m.type === 'chatInfo')).toMatchObject({ info: { models: [{ value: 'opus', efforts: ['low', 'max'] }, { value: 'mini', efforts: [] }], commands: [{ name: 'compact' }] } });
+    expect(t.status()).toMatchObject({ busy: false, model: '', applied: { model: 'o-1', effort: 'low' } });
+
+    t.chat.handle({ type: 'chatEffort', effort: 'max' });
+    t.chat.handle({ type: 'chatModel', model: 'mini' });
+    expect(s.asked.find((a: any) => a.subtype === 'set_model').fields).toEqual({ model: 'mini' });
+    expect(t.status()).toMatchObject({ model: 'mini', effort: '' }); // it has no effort levels
+
+    t.chat.handle({ type: 'chatModel', model: '' }); // back to the settings: a new process reads them
+    await t.send('x');
+    expect(fake.sessions[1].o).toMatchObject({ model: '', effort: '' });
+  });
+
+  it('starts nothing for a menu without consent', async () => {
+    const t = setup();
+    fake.answer = undefined;
+    t.chat.handle({ type: 'chatInfo' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fake.sessions).toHaveLength(0);
+  });
+
+  it('sends images, also without text', async () => {
+    const t = setup();
+    t.chat.handle({ type: 'chatSend', text: '', images: [{ type: 'image/png', data: 'AA' }] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fake.sessions).toHaveLength(1);
+    expect((t.chat.snapshot()[0] as any).items[0]).toMatchObject({ kind: 'user', images: 1 });
+  });
+
+  it('explains a missing Claude Code and leaves nothing running', async () => {
+    const t = setup();
+    await t.send('x');
+    fake.sessions[0].o.onExit('spawn ENOENT', true);
+    expect(t.texts().at(-1)).toContain('Install it');
+    expect(t.status().busy).toBe(false);
+  });
+
+  it('sends streaming text at most every 50 ms, in order', async () => {
+    const t = setup();
+    await t.send('x');
+    const s = fake.sessions[0];
+    const ev = (event: object) => ({ type: 'stream_event', event });
+    s.feed(ev({ type: 'content_block_start', index: 0, content_block: { type: 'text' } }));
+    t.posts.length = 0;
+    for (let i = 0; i < 20; i++) s.feed(ev({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'a' } }));
+    expect(t.posts).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(60);
+    expect(t.posts).toHaveLength(1);
+    expect(t.posts[0]).toMatchObject({ item: { text: 'a'.repeat(20) } });
+  });
+});

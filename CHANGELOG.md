@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.0.5
+- The chat box can do more: choose the model and effort, run `/` commands, mention files with `@`, attach or paste images, and add the file or lines you have open
+- Open and continue earlier chats of the project, or continue one in the terminal
+- See how full the conversation's context is
+
+## 0.0.4
+- The map opens by itself when you open a project. To turn that off, uncheck **Agent Map: Open On Startup** in the settings
+- Chat under the map: ask your own Claude Code for changes, with Allow and Deny, modes, stop and follow-ups
+- An "AI agent" cursor shows on the map what Claude is working on, down to the button or field, with small popups
+- The map fits itself again when the chat takes room, unless you moved it
+- Claude Code's temporary save files no longer show up as deleted files
+
 ## 0.0.3
 - Clearer description, README and keywords, so Agent Map is easier to find in the extension stores
 - No changes to how the extension works
