@@ -5,9 +5,12 @@ import { assignGroups, humanize } from './groups';
 import { assignTableGroups } from './tableGroups';
 import { bestRoute, parseUrl, pathString } from './paths';
 import { Resolver, type Project } from './resolve';
+import { SHARE_FROM, Sight } from './sight';
 
 /** Safety net for tangled code bases: how many functions one screen or endpoint may lead to. */
 const MAX_UNITS = 2500;
+/** A method name in more files than this says nothing about which one is meant: load, save, build. */
+const MANY = 3;
 /** Pieces kept per screen preview, and columns per table. */
 const MAX_WIRE = 10;
 const MAX_COLUMNS = 60;
@@ -20,6 +23,41 @@ interface Reached {
   navs: { file: string; fact: Fact<'navs'> }[];
   models: { file: string; table: { name: string; engine: string }; op: FlowOp; line: number }[];
   files: Set<string>;
+}
+
+interface Route {
+  method: string;
+  segments: string[];
+  node: FlowNode;
+}
+
+interface RouteIndex {
+  /** By the last fixed segment: "boats" for /boats/:id. */
+  byLast: Map<string, Route[]>;
+  /** Routes that end with a parameter, by number of segments: "/users/me" may be served by "/users/:id". */
+  byParam: Map<number, Route[]>;
+}
+
+/** What a piece of code leads to in one file it can see. */
+interface Hit {
+  file: string;
+  /** Functions it names. */
+  names: string[];
+  /** It creates a class of this file, so constructor, initState and the like run too. */
+  makes: boolean;
+}
+
+/**
+ * What was already followed in one trace. Coming to the same name in the same file again, from wherever, leads to
+ * nothing new. Without this, a project where every file sees every other takes "screens x functions x files" steps.
+ */
+class Followed {
+  /** File -> names followed from there. */
+  readonly from = new Map<string, Set<string>>();
+  /** Name -> shared lists of files (see Sight) that were searched for it. */
+  readonly lists = new Map<string, Set<ReadonlyMap<string, number>>>();
+  /** Name -> files that have it and were not reached yet. */
+  readonly left = new Map<string, Set<string>>();
 }
 
 export function buildGraph(project: Project): FlowGraph {
@@ -44,15 +82,29 @@ class Linker {
   /** Helper function -> the tables it opens by parameter, with the file it lives in. */
   private readonly tableHelpers = new Map<string, { file: string; index: number; store: Fact<'stores'> }[]>();
   private readonly unitIndex = new Map<string, Map<string, Unit[]>>();
-  private readonly neighbourCache = new Map<string, string[]>();
+  /** Function name -> files that have one. */
+  private readonly unitFiles = new Map<string, string[]>();
+
+  // Every screen walks through the same shared code, so these are worked out only once.
+  private readonly sightCache = new Map<string, Sight>();
+  /** By the list itself: files behind one barrel share it. */
+  private readonly placeCache = new Map<readonly string[], Map<string, number>>();
+  /** Identifiers of a function -> those that name a function somewhere. Most are variables and lead nowhere. */
+  private readonly knownCache = new Map<readonly string[], { ids: string[]; size: number }>();
+  /** Files by name, as a set. */
+  private readonly memberCache = new Map<readonly string[], Set<string>>();
+  private readonly implCache = new Map<readonly string[], string[]>();
+  private readonly barrelCache = new Map<string, string[]>();
+  private readonly modelCache = new Map<string, { name: string; engine: string } | undefined>();
+  private readonly installedCache = new Map<string, boolean>();
+  private readonly helperCache = new Map<string, FileFacts['named']>();
+  private readonly namedCache = new Map<string, Set<string>>();
+  /** Class names in lower case -> as written. */
+  private readonly classByWord = new Map<string, string[]>();
+  private readonly packageCache = new Map<string, { dir: string; text: string }>();
 
   constructor(private readonly project: Project) {
     this.resolver = new Resolver(project);
-    const push = (map: Map<string, string[]>, k: string, v: string) => {
-      const list = map.get(k);
-      if (list) list.push(v);
-      else map.set(k, [v]);
-    };
     for (const [key, f] of project.files) {
       for (const store of f.stores) {
         if (!store.param) continue;
@@ -76,7 +128,10 @@ class Linker {
       for (const u of f.units) {
         const list = index.get(u.name);
         if (list) list.push(u);
-        else index.set(u.name, [u]);
+        else {
+          index.set(u.name, [u]);
+          push(this.unitFiles, u.name, key);
+        }
       }
       this.unitIndex.set(key, index);
     }
@@ -97,17 +152,26 @@ class Linker {
     }
 
     const routes = endpoints.map((e) => ({ method: e.method, segments: e.segments, node: e.node, callable: e.callable }));
-    const byLast = this.indexRoutes(routes.filter((r) => !r.callable && r.node.kind === 'endpoint'));
+    const index = this.indexRoutes(routes.filter((r) => !r.callable && r.node.kind === 'endpoint'));
     const byName = new Map(routes.filter((r) => r.callable).map((r) => [r.node.label, r.node]));
     const navIndex = this.indexNavigation();
+    // Many screens share a call or a link. Where it leads is the same for all of them.
+    const callTargets = new Map<Fact<'calls'>, FlowNode | undefined>();
+    const navTargets = new Map<Fact<'navs'>, FlowNode | undefined>();
 
     for (const [file, node] of this.screens) {
       const reached = this.trace(file, null);
       this.own(node.id, reached.files);
       this.linkData(node.id, reached);
-      for (const { file: at, fact } of reached.calls) this.linkCall(node, at, fact, byLast, byName);
+      for (const { file: at, fact } of reached.calls) {
+        const target = remember(callTargets, fact, () => this.callTarget(at, fact, index, byName));
+        if (!target) continue;
+        // The call may not say how it is sent (a helper hides it), but the route does.
+        const method = fact.method === 'ANY' && target.method ? target.method : fact.method;
+        this.edge(node.id, target.id, 'call', /^(POST|PUT|PATCH|DELETE|CALL)$/.test(method) ? 'write' : 'read', at, fact.line);
+      }
       for (const { file: at, fact } of reached.navs) {
-        const target = this.navTarget(at, fact.target, navIndex);
+        const target = remember(navTargets, fact, () => this.navTarget(at, fact.target, navIndex));
         if (target && target !== node) this.edge(node.id, target.id, 'nav', 'read', at, fact.line);
       }
     }
@@ -190,15 +254,15 @@ class Linker {
         const app = /(?:^|\/)(?:app|routes)\/((?:.*\/)?)(?:\+?page)\.(?:[jt]sx?|svelte)$/.exec(rel);
         const pages = /(?:^|\/)pages\/(?!api\/)(.*)\.(?:[jt]sx?|vue)$/.exec(rel);
         const isNextPages = pages && /(?:^|\/)(?:src\/)?pages\//.test(rel) && !/^_/.test(base);
+        let byPlace: string | undefined;
         const route = app ? app[1] : isNextPages ? pages[1].replace(/(?:^|\/)index$/, '') : undefined;
         if (route !== undefined) {
           const segs = route.split('/').filter((s) => s && !/^[(@]/.test(s));
           const name = [...segs].reverse().find((s) => !/^[[:]/.test(s));
           const detail = segs.length > 0 && /^[[:]/.test(segs[segs.length - 1]);
           if (app || !(routed.get(key.split('/')[0]) ?? 0)) add(key, name ? humanize(name) + (detail ? ' detail' : '') : 'Home', 1, '/' + segs.join('/'));
-        } else if (this.fileRoute(key, rel, f) !== undefined) {
-          const path = this.fileRoute(key, rel, f)!;
-          const segs = path.split('/').filter(Boolean);
+        } else if ((byPlace = this.fileRoute(key, rel, f)) !== undefined) {
+          const segs = byPlace.split('/').filter(Boolean);
           const name = [...segs].reverse().find((s) => !/^[[$:]/.test(s));
           add(key, name ? humanize(name) + (/^[[$:]/.test(segs.at(-1)!) ? ' detail' : '') : 'Home', 1, '/' + segs.join('/'));
         } else if (!(routed.get(key.split('/')[0]) ?? 0) && /(?:^|\/)(screens|views)\//.test(rel) && /^[A-Z]/.test(base) && /\.(jsx|tsx|js|vue)$/.test(rel)) {
@@ -246,12 +310,13 @@ class Linker {
 
   /** The nearest package.json above a file. */
   private packageOf(file: string): { dir: string; text: string } {
-    let best = '';
-    for (const key of this.project.manifests.keys()) {
-      const dir = key.slice(0, key.lastIndexOf('/') + 1);
-      if (key.endsWith('/package.json') && file.startsWith(dir) && dir.length > best.length) best = dir;
-    }
-    return { dir: best, text: this.project.manifests.get(`${best}package.json`) ?? '' };
+    return remember(this.packageCache, file.slice(0, file.lastIndexOf('/') + 1), (folder) => {
+      for (let dir = folder; dir; dir = dir.slice(0, dir.lastIndexOf('/', dir.length - 2) + 1)) {
+        const text = this.project.manifests.get(`${dir}package.json`);
+        if (text !== undefined) return { dir, text };
+      }
+      return { dir: '', text: '' };
+    });
   }
 
   /** `<Guard><Layout><Boats/></Layout></Guard>`: the innermost component we have a file for. */
@@ -316,23 +381,35 @@ class Linker {
   // ---------- tracing ----------
 
   /** Files visible from `file`: imports (through barrel files), its package, implementations of its interfaces. */
-  private neighbours(file: string): string[] {
-    let out = this.neighbourCache.get(file);
-    if (out) return out;
-    const f = this.project.files.get(file)!;
-    const set = new Set<string>(this.resolver.siblings(file));
-    for (const spec of f.imports) for (const k of this.throughBarrels(this.resolver.resolve(file, spec))) set.add(k);
-    // Clean architecture: the caller only imports the abstract repository; the code is in a subclass.
-    for (const k of [...set]) {
-      if (f.lang === 'go') break;
-      for (const c of this.project.files.get(k)!.classes) for (const impl of this.subclassFiles.get(c) ?? []) if (!this.screens.has(impl)) set.add(impl);
-    }
-    set.delete(file);
-    this.neighbourCache.set(file, (out = [...set]));
-    return out;
+  private sight(file: string): Sight {
+    return remember(this.sightCache, file, () => {
+      const f = this.project.files.get(file)!;
+      const lists = [this.resolver.siblings(file), ...f.imports.map((spec) => this.throughBarrels(this.resolver.resolve(file, spec)))];
+      const out = new Sight(file);
+      const index = (l: readonly string[]) => remember(this.placeCache, l, () => new Map(l.map((k, i) => [k, i])));
+      for (const list of lists) out.add(list, index);
+      // Clean architecture: the caller only imports the abstract repository; the code is in a subclass.
+      if (f.lang !== 'go') lists.forEach((list) => (list.length >= SHARE_FROM ? out.addLoose(this.implementations(list), index) : out.add(this.implementations(list), index)));
+      return out;
+    });
+  }
+
+  private implementations(files: string[]): string[] {
+    return remember(this.implCache, files, () => {
+      const out = new Set<string>();
+      for (const k of files) {
+        for (const c of this.project.files.get(k)!.classes) for (const impl of this.subclassFiles.get(c) ?? []) if (!this.screens.has(impl)) out.add(impl);
+      }
+      return [...out];
+    });
   }
 
   private throughBarrels(files: string[]): string[] {
+    if (files.length === 1) return remember(this.barrelCache, files[0], () => this.unfold(files));
+    return files.some((k) => this.project.files.get(k)!.reexports.length) ? this.unfold(files) : files;
+  }
+
+  private unfold(files: string[]): string[] {
     const out = new Set<string>();
     const visit = (k: string) => {
       if (out.has(k)) return;
@@ -343,6 +420,98 @@ class Linker {
     return [...out];
   }
 
+  /** Files with a class that `file` names itself: `ItemService`, or a variable called after it, `_itemService`. */
+  private namedClasses(file: string): Set<string> {
+    return remember(this.namedCache, file, () => {
+      if (!this.classByWord.size) for (const c of this.classFiles.keys()) remember(this.classByWord, c.toLowerCase(), () => []).push(c);
+      const out = new Set<string>();
+      for (const id of this.project.files.get(file)!.ids) {
+        for (const c of this.classByWord.get(id.replace(/^_+/, '').replace(/(?<=.)Provider$/, '').toLowerCase()) ?? []) {
+          this.classFiles.get(c)!.forEach((k) => out.add(k));
+          this.subclassFiles.get(c)?.forEach((k) => out.add(k));
+        }
+      }
+      return out;
+    });
+  }
+
+  private known(ids: string[]): { ids: string[]; size: number } {
+    return remember(this.knownCache, ids, () => {
+      const all = new Set(ids);
+      return { ids: [...all].filter((id) => this.unitFiles.has(id)), size: all.size };
+    });
+  }
+
+  /**
+   * Where code of `file` that mentions `ids` and creates `makes` leads to, in the order in which it sees the files.
+   * Leaves out what this trace has been to before.
+   */
+  private hits(file: string, ids: string[], makes: Iterable<string>, done: { ids: Followed; makes: Followed }): Hit[] {
+    const { lang } = this.project.files.get(file)!;
+    let sight = this.sight(file);
+    const byClass = lang === 'jvm' || lang === 'swift' || lang === 'php';
+    if (byClass) {
+      // No usable import paths: find the files by the class names mentioned. So here each function sees other files.
+      const root = file.split('/')[0] + '/';
+      sight = sight.copy();
+      for (const id of ids) {
+        for (const k of this.classFiles.get(id) ?? []) {
+          if (!k.startsWith(root)) continue;
+          sight.see(k);
+          this.subclassFiles.get(id)?.forEach((sub) => sight.see(sub));
+        }
+      }
+    }
+
+    const found = new Map<string, Hit & { at: number }>();
+    const reach = (k: string, at: number) => remember(found, k, () => ({ file: k, names: [], makes: false, at }));
+    const follow = (names: Iterable<string>, all: Map<string, string[]>, done: Followed, methods: boolean, mark: (h: Hit, name: string) => void) => {
+      const seen = remember(done.from, file, () => new Set());
+      for (const name of names) {
+        if (!byClass && seen.has(name)) continue;
+        seen.add(name);
+        const files = all.get(name);
+        if (!files) continue;
+        const reached = (k: string) => mark(reach(k, sight.at(k)!), name);
+        // Through a barrel file, `service.load()` sees the `load` of every class of the app. Only a class this file
+        // names can be meant.
+        const named = methods && !byClass && lang !== 'go' && files.length > MANY ? this.namedClasses(file) : undefined;
+        const meant = (k: string) => !named || named.has(k) || !sight.loose.has(k);
+        // "build" may be in thousands of files of which this one sees twenty, or the other way round: take the shorter way.
+        if (files.length < sight.own.size) {
+          for (const k of files) if (sight.own.has(k) && meant(k)) reached(k);
+        } else {
+          const having = remember(this.memberCache, files, () => new Set(files));
+          for (const k of sight.own.keys()) if (having.has(k) && meant(k)) reached(k);
+        }
+        if (!sight.shared.length) continue;
+        const searched = remember(done.lists, name, () => new Set());
+        const left = remember(done.left, name, () => new Set(files));
+        // Those left out stay in `left`: another file on the way may name them.
+        for (const k of named ?? []) {
+          if (!left.has(k) || sight.at(k) === undefined) continue;
+          left.delete(k);
+          reached(k);
+        }
+        for (const { at } of sight.shared) {
+          if (searched.has(at)) continue;
+          searched.add(at);
+          const [few, many] = at.size < left.size ? [at, left] : [left, at];
+          for (const k of few.keys()) {
+            if (!many.has(k) || (named && this.project.files.get(k)!.classes.length)) continue;
+            left.delete(k);
+            reached(k);
+          }
+        }
+      }
+    };
+    follow(this.known(ids).ids, this.unitFiles, done.ids, true, (h, name) => {
+      if (h.names.at(-1) !== name) h.names.push(name); // seen in two ways
+    });
+    follow(makes, this.classFiles, done.makes, false, (h) => (h.makes = true));
+    return [...found.values()].sort((a, b) => a.at - b.at);
+  }
+
   /**
    * Follow the code from a starting point, function by function: from the identifiers a function
    * mentions to the functions with that name in the files it can see. seed = null starts with a whole file.
@@ -351,7 +520,8 @@ class Linker {
     const out: Reached = { calls: [], stores: [], navs: [], models: [], files: new Set([start]) };
     const activeUnits = new Map<string, Set<Unit>>();
     const topLevel = new Set<string>();
-    const queue: { file: string; ids: string[]; makes: ReadonlySet<string> }[] = [];
+    const queue: { file: string; ids: string[]; makes: string[] }[] = [];
+    const done = { ids: new Followed(), makes: new Followed() };
     let budget = MAX_UNITS;
 
     const activate = (file: string, u: Unit) => {
@@ -360,7 +530,7 @@ class Linker {
       if (set.has(u) || budget-- <= 0) return;
       set.add(u);
       out.files.add(file);
-      queue.push({ file, ids: u.ids, makes: new Set(u.makes) });
+      queue.push({ file, ids: u.ids, makes: u.makes });
     };
 
     if (seed === null) {
@@ -368,34 +538,24 @@ class Linker {
       const f = this.project.files.get(start)!;
       f.units.forEach((u) => activate(start, u));
       // Whatever class the screen itself names (`extends GetView<LoginController>`) starts with it.
-      queue.push({ file: start, ids: f.ids, makes: new Set(f.ids) });
+      queue.push({ file: start, ids: f.ids, makes: f.ids });
     } else {
-      queue.push({ file: start, ids: seed, makes: new Set(seed) });
+      queue.push({ file: start, ids: seed, makes: seed });
     }
 
-    for (let item = queue.shift(); item; item = queue.shift()) {
-      const lang = this.project.files.get(item.file)!.lang;
-      const visible = [item.file, ...this.neighbours(item.file)];
-      if (lang === 'jvm' || lang === 'swift' || lang === 'php') {
-        // No usable import paths: find the files by the class names mentioned.
-        const root = item.file.split('/')[0] + '/';
-        for (const id of item.ids) for (const k of this.classFiles.get(id) ?? []) if (k.startsWith(root)) visible.push(k, ...(this.subclassFiles.get(id) ?? []));
-      }
-      const ids = new Set(item.ids);
-      for (const file of visible) {
+    for (let i = 0; i < queue.length; i++) {
+      const item = queue[i];
+      const { size } = this.known(item.ids);
+      for (const { file, names, makes } of this.hits(item.file, item.ids, item.makes, done)) {
         // Another screen is a node of its own. Its data belongs to it, not to whoever links there.
         if (file !== start && this.screens.has(file)) continue;
-        const f = this.project.files.get(file)!;
-        const index = this.unitIndex.get(file)!;
         const before = activeUnits.get(file)?.size ?? 0;
-        if (index.size < ids.size) {
-          for (const [name, list] of index) if (ids.has(name)) list.forEach((u) => activate(file, u));
-        } else {
-          for (const id of ids) index.get(id)?.forEach((u) => activate(file, u));
-        }
-        const usesClass = f.classes.some((c) => item.makes.has(c));
-        const touched = usesClass || (activeUnits.get(file)?.size ?? 0) > before;
-        if (usesClass) for (const u of f.units) if (u.auto) activate(file, u);
+        const index = this.unitIndex.get(file)!;
+        // The order decides what still fits into the budget, and which place in the code an arrow names.
+        if (names.length > 1 && index.size < size) names.sort((a, b) => order(index, a) - order(index, b));
+        for (const name of names) index.get(name)!.forEach((u) => activate(file, u));
+        const touched = makes || (activeUnits.get(file)?.size ?? 0) > before;
+        if (makes) for (const u of this.project.files.get(file)!.units) if (u.auto) activate(file, u);
         if (touched && file !== start) topLevel.add(file);
       }
     }
@@ -407,22 +567,16 @@ class Linker {
       const active = activeUnits.get(file);
       const live = (pos: number) => {
         if (range && file === start && pos >= range.start && pos < range.end) return true;
-        let inside = false;
-        for (const u of f.units) {
-          if (u.start > pos) break;
-          if (pos < u.end) {
-            if (active?.has(u)) return true;
-            inside = true;
-          }
-        }
+        const unit = unitAt(f.units, pos);
+        if (unit) return !!active?.has(unit);
         // Class fields and other code outside functions counts once the file is in use.
-        return !inside && topLevel.has(file) && !f.routes.some((r) => r.pos <= pos && pos < r.end);
+        return topLevel.has(file) && !f.routes.some((r) => r.pos <= pos && pos < r.end);
       };
       for (const fact of f.calls) if (live(fact.pos)) out.calls.push({ file, fact });
       for (const fact of f.stores) if (!fact.param && live(fact.pos)) out.stores.push({ file, fact });
-      for (const call of f.named) {
+      for (const call of this.helperCalls(file)) {
         for (const h of this.tableHelpers.get(call.callee) ?? []) {
-          if (h.index !== call.index || !live(call.pos) || (h.file !== file && !this.neighbours(file).includes(h.file))) continue;
+          if (h.index !== call.index || !live(call.pos) || (h.file !== file && this.sight(file).at(h.file) === undefined)) continue;
           out.stores.push({ file, fact: { pos: call.pos, line: call.line, name: call.name, op: h.store.op, engine: h.store.engine } });
         }
       }
@@ -439,8 +593,18 @@ class Linker {
       // A handler written right into the route is no function with a name of its own.
       if (file === start && range && seed) for (const id of seed) use(id, range.start, range.end);
     }
-    for (const m of mentioned) if (!out.models.some((o) => o.table.name === m.table.name)) out.models.push(m);
+    const said = new Set(out.models.map((o) => o.table.name));
+    for (const m of mentioned) {
+      if (said.has(m.table.name)) continue;
+      said.add(m.table.name);
+      out.models.push(m);
+    }
     return out;
+  }
+
+  /** The calls of a file that may go to a helper which opens a table by parameter: few of the thousands it can have. */
+  private helperCalls(file: string): FileFacts['named'] {
+    return remember(this.helperCache, file, () => this.project.files.get(file)!.named.filter((c) => this.tableHelpers.has(c.callee)));
   }
 
   /**
@@ -448,6 +612,10 @@ class Linker {
    * and every `type User` would seem to read the table.
    */
   private modelIn(file: string, id: string): { name: string; engine: string } | undefined {
+    return remember(this.modelCache, `${file}\n${id}`, () => this.findModel(file, id));
+  }
+
+  private findModel(file: string, id: string): { name: string; engine: string } | undefined {
     const f = this.project.files.get(file)!;
     if (f.typeOnly.includes(id)) return undefined;
     const root = file.split('/')[0] + '/';
@@ -456,26 +624,25 @@ class Linker {
       found = found.filter((m) => m.file.startsWith(root) && this.project.files.get(m.file)!.lang === f.lang); // no import paths to check
     } else {
       const spec = f.bindings[id];
-      const from = spec ? this.throughBarrels(this.resolver.resolve(file, spec)) : this.neighbours(file);
+      const from = spec ? this.throughBarrels(this.resolver.resolve(file, spec)) : [...this.sight(file).files()];
       if (spec && !from.length) {
         // An alias we cannot follow (tsconfig paths) may lead to the model; an installed package does not.
         const name = spec.split('/').slice(0, spec.startsWith('@') ? 2 : 1).join('/');
-        const installed = [...this.project.manifests.values()].some((text) => text.includes(`"${name}"`));
-        found = installed ? [] : found.filter((m) => m.file.startsWith(root));
+        found = this.installed(name) ? [] : found.filter((m) => m.file.startsWith(root));
       } else {
-        const sees = new Set(from);
-        for (const k of from) {
-          // models/index.js and models/__init__.py hand on what they import.
-          if (!/\/(?:index\.\w+|__init__\.py)$/.test(k)) continue;
-          for (const n of this.neighbours(k)) sees.add(n);
-          const dir = k.slice(0, k.lastIndexOf('/') + 1);
-          if (spec) for (const m of found) if (m.file.startsWith(dir)) sees.add(m.file);
-        }
-        found = found.filter((m) => sees.has(m.file));
+        const direct = new Set(from);
+        // models/index.js and models/__init__.py hand on what they import.
+        const packages = [...direct].filter((k) => /\/(?:index\.\w+|__init__\.py)$/.test(k));
+        found = found.filter((m) => direct.has(m.file) || packages.some((k) =>
+          this.sight(k).at(m.file) !== undefined || (spec && m.file.startsWith(k.slice(0, k.lastIndexOf('/') + 1)))));
       }
     }
     // Two tables under one name: nobody knows which one.
     return new Set(found.map((m) => m.name.toLowerCase())).size === 1 ? found[0] : undefined;
+  }
+
+  private installed(name: string): boolean {
+    return remember(this.installedCache, name, () => [...this.project.manifests.values()].some((text) => text.includes(`"${name}"`)));
   }
 
   // ---------- previews ----------
@@ -571,48 +738,37 @@ class Linker {
     }
   }
 
-  private indexRoutes<T extends { segments: string[] }>(routes: T[]): Map<string, T[]> {
-    const map = new Map<string, T[]>();
-    for (const r of routes) {
-      const last = lastStatic(r.segments);
-      const list = map.get(last);
-      if (list) list.push(r);
-      else map.set(last, [r]);
-    }
-    return map;
+  private indexRoutes(routes: Route[]): RouteIndex {
+    const byLast = new Map<string, Route[]>();
+    for (const r of routes) push(byLast, lastStatic(r.segments), r);
+    const byParam = new Map<number, Route[]>();
+    for (const r of [...byLast.values()].flat()) if (r.segments.at(-1) === '*') push(byParam, r.segments.length, r);
+    return { byLast, byParam };
   }
 
-  private linkCall(
-    screen: FlowNode, file: string, fact: Fact<'calls'>,
-    routes: Map<string, { method: string; segments: string[]; node: FlowNode }[]>, callables: Map<string, FlowNode>,
-  ): void {
+  /** The route a call goes to, or a stand-in for one we do not have. Undefined: no call to a backend at all. */
+  private callTarget(file: string, fact: Fact<'calls'>, routes: RouteIndex, callables: Map<string, FlowNode>): FlowNode | undefined {
     const text = this.text(fact.url, this.project.files.get(file)!);
-    if (text === undefined) return;
-    const to = (n: FlowNode) => {
-      // The call may not say how it is sent (a helper hides it), but the route does.
-      const method = fact.method === 'ANY' && n.method ? n.method : fact.method;
-      this.edge(screen.id, n.id, 'call', /^(POST|PUT|PATCH|DELETE|CALL)$/.test(method) ? 'write' : 'read', file, fact.line);
-    };
-
+    if (text === undefined) return undefined;
     if (fact.callable) {
-      return to(callables.get(text) ?? this.node({ id: `miss:CALL ${text}`, lane: 'be', kind: 'missing', label: text, method: 'CALL', sub: 'no code found', group: 'Not found', file: '', line: 0 }));
+      return callables.get(text) ?? this.node({ id: `miss:CALL ${text}`, lane: 'be', kind: 'missing', label: text, method: 'CALL', sub: 'no code found', group: 'Not found', file: '', line: 0 });
     }
     const url = parseUrl(text);
-    if (url.segments.length === 0 && !url.host) return;
-    if (/\.(json|png|jpe?g|svg|webp|gif|mp[34]|pdf|css|js|html?|riv|ttf)$/i.test(url.segments.at(-1) ?? '')) return; // static file
+    if (url.segments.length === 0 && !url.host) return undefined;
+    if (/\.(json|png|jpe?g|svg|webp|gif|mp[34]|pdf|css|js|html?|riv|ttf)$/i.test(url.segments.at(-1) ?? '')) return undefined; // static file
     const last = lastStatic(url.segments);
     const route = last
-      ? bestRoute(fact.method, url.segments, routes.get(last) ?? []) ??
+      ? bestRoute(fact.method, url.segments, routes.byLast.get(last) ?? []) ??
         // "/users/me" may be served by "/users/:id".
-        bestRoute(fact.method, url.segments, [...routes.values()].flat().filter((r) => r.segments.length === url.segments.length && r.segments.at(-1) === '*'))
+        bestRoute(fact.method, url.segments, routes.byParam.get(url.segments.length) ?? [])
       : undefined;
-    if (route) return to(route.node);
+    if (route) return route.node;
     if (url.host && url.host !== '*') {
-      return to(this.node({ id: `ext:${url.host}`, lane: 'be', kind: 'external', label: url.host, sub: 'third-party API', group: 'External APIs', file: '', line: 0 }));
+      return this.node({ id: `ext:${url.host}`, lane: 'be', kind: 'external', label: url.host, sub: 'third-party API', group: 'External APIs', file: '', line: 0 });
     }
-    if (!last) return;
+    if (!last) return undefined;
     const label = pathString(url.segments.map((s) => (s === '*' ? ':id' : s)));
-    to(this.node({ id: `miss:${fact.method} ${label}`, lane: 'be', kind: 'missing', label, method: fact.method, sub: 'no code found', file: '', line: 0 }));
+    return this.node({ id: `miss:${fact.method} ${label}`, lane: 'be', kind: 'missing', label, method: fact.method, sub: 'no code found', file: '', line: 0 });
   }
 
   private indexNavigation() {
@@ -683,6 +839,39 @@ function pickWire(all: WireItem[]): WireItem[] {
   });
   for (let i = kept.length - 1; i >= 0 && kept.length > MAX_WIRE - 1; i--) if (kept[i].kind === 'text') kept.splice(i, 1);
   return [...(title ? [title] : []), ...kept.slice(0, MAX_WIRE - 1)];
+}
+
+/** Position of a name among the functions of a file. */
+function order(index: Map<string, Unit[]>, name: string): number {
+  return index.get(name)![0].start;
+}
+
+/** `map.get(key)`, worked out on first use. An undefined result is remembered as well. */
+function remember<K, V>(map: Map<K, V>, key: K, make: (key: K) => V): V {
+  const known = map.get(key);
+  if (known !== undefined || map.has(key)) return known!;
+  const value = make(key);
+  map.set(key, value);
+  return value;
+}
+
+function push<K, V>(map: Map<K, V[]>, key: K, value: V): void {
+  const list = map.get(key);
+  if (list) list.push(value);
+  else map.set(key, [value]);
+}
+
+/** The function around a position. They are sorted and never overlap (see `units` in extract.ts). */
+function unitAt(units: Unit[], pos: number): Unit | undefined {
+  let lo = 0;
+  let hi = units.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (units[mid].start <= pos) lo = mid + 1;
+    else hi = mid;
+  }
+  const u = units[lo - 1];
+  return u && pos < u.end ? u : undefined;
 }
 
 const lastStatic = (segments: string[]) => segments.filter((s) => s !== '*').at(-1)?.toLowerCase() ?? '';

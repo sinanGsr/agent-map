@@ -7,9 +7,11 @@ import { StringDecoder } from 'node:string_decoder';
 import * as vscode from 'vscode';
 import { AGENT_MAP_DIR } from '../model/exclude';
 import { splitLines } from '../model/events';
+import { inSlices } from '../model/slices';
 
 /** On startup read only the end of the log: enough for the recent change sets, bounded in cost. */
 const INITIAL_TAIL_BYTES = 4 * 1024 * 1024;
+const BATCH = 200;
 
 export class EventsFollower implements vscode.Disposable {
   readonly file: string;
@@ -21,10 +23,13 @@ export class EventsFollower implements vscode.Disposable {
   private reading = false;
   private again = false;
   private readonly watcher: vscode.FileSystemWatcher;
+  private disposed = false;
 
   constructor(
     folder: vscode.WorkspaceFolder,
     private readonly onLines: (lines: string[]) => void,
+    /** false: only what is written from now on. */
+    private readonly history = true,
   ) {
     this.file = path.join(folder.uri.fsPath, ...AGENT_MAP_DIR.split('/'), 'events.jsonl');
     this.watcher = vscode.workspace.createFileSystemWatcher(
@@ -77,7 +82,8 @@ export class EventsFollower implements vscode.Disposable {
     let skipPartialFirstLine = false;
     if (this.first) {
       this.first = false;
-      if (stat.size > INITIAL_TAIL_BYTES) {
+      if (!this.history) this.offset = stat.size;
+      else if (stat.size > INITIAL_TAIL_BYTES) {
         this.offset = stat.size - INITIAL_TAIL_BYTES;
         skipPartialFirstLine = true;
       }
@@ -98,13 +104,17 @@ export class EventsFollower implements vscode.Disposable {
       const { lines, rest } = splitLines(this.rest, this.decoder.write(buf.subarray(0, bytesRead)));
       this.rest = rest;
       if (skipFirst) lines.shift();
-      if (lines.length) this.onLines(lines);
+      // The first read has thousands of lines. Batches, so that each one is a single update of the views.
+      const batches: string[][] = [];
+      for (let i = 0; i < lines.length; i += BATCH) batches.push(lines.slice(i, i + BATCH));
+      await inSlices(batches, (b) => this.onLines(b), () => this.disposed);
     } finally {
       await fh.close();
     }
   }
 
   dispose(): void {
+    this.disposed = true;
     this.watcher.dispose();
   }
 }

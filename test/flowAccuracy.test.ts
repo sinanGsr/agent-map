@@ -153,3 +153,21 @@ describe('screens', () => {
     }).map((s) => s.split(' ').at(-1))).toEqual(['/books']);
   });
 });
+
+describe('a barrel file that exports the whole app', () => {
+  const N = 20;
+  const files: Record<string, string> = { 'app/lib/all.dart': Array.from({ length: N }, (_, i) => `export 's${i}.dart';\nexport 'p${i}_page.dart';`).join('\n') + "\nexport 'repo.dart';\nexport 'repo_impl.dart';" };
+  for (let i = 0; i < N; i++) {
+    files[`app/lib/s${i}.dart`] = `import 'all.dart';\nclass S${i}Service {\n  Future load() async { return http.get(Uri.parse('/api/s${i}')); }\n}`;
+    files[`app/lib/p${i}_page.dart`] = `import 'all.dart';\nclass P${i}Page extends StatelessWidget {\n  final service = S${i}Service();\n  Widget build(BuildContext context) { service.load(); return Scaffold(body: Text('${i}')); }\n}`;
+  }
+  // By a variable called after the class, and through an abstract class.
+  files['app/lib/p1_page.dart'] = files['app/lib/p1_page.dart'].replace('final service = S1Service();', '').replace('service.load()', '_s1Service.load()');
+  files['app/lib/repo.dart'] = "import 'all.dart';\nabstract class Repo {\n  Future load();\n}";
+  files['app/lib/repo_impl.dart'] = "import 'all.dart';\nclass RepoImpl implements Repo {\n  Future load() async { return http.get(Uri.parse('/api/repo')); }\n}";
+  files['app/lib/p2_page.dart'] = files['app/lib/p2_page.dart'].replace('final service = S2Service();', 'final Repo service;');
+  it('does not link every screen with every route', () => {
+    const calls = graphOf(files).edges.filter((e) => e.kind === 'call').map((e) => `${e.from.split('/').pop()} ${e.to.split('/').pop()}`).sort();
+    expect(calls).toEqual(Array.from({ length: N }, (_, i) => `p${i}_page.dart ${i === 2 ? 'repo' : `s${i}`}`).sort());
+  });
+});

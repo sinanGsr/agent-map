@@ -1,12 +1,16 @@
 // Everything Agent Map knows about the workspace, independent of any UI:
-// hook events -> change sets, and the file watcher -> file index + attribution.
+// what Claude Code did -> change sets, and the file watcher -> file index + attribution.
 // Lives from activation until VS Code closes; the map panel and the sidebar only read from it.
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { ChangeSetStore, summarize, type ChangeSet } from './model/changeSets';
-import { parseEventLine, toWorkspaceRelative, type AgentEvent } from './model/events';
+import { parseEventLine, toProjectRelative, toWorkspaceRelative, type AgentEvent } from './model/events';
 import { isExcluded } from './model/exclude';
+import { realPath } from './chat/editorLink';
 import { EventsFollower } from './sources/eventsFollower';
 import { FileIndex } from './sources/fileIndex';
+import { hooksIn } from './sources/hooks/installHooks';
+import { TranscriptFollower } from './sources/transcripts';
 import type { FileActivity, HostToWebview } from './shared/messages';
 
 /** How long a watcher event waits for a hook line that explains it (see attributeLater). */
@@ -16,16 +20,23 @@ const USER_SAVE_MS = 3000;
 
 const HIDDEN_KEY = 'agentMap.hidden';
 
+type Recording = 'hooks' | 'sessions' | 'off';
 type FsKind = 'create' | 'change' | 'delete';
 
 export class AgentService implements vscode.Disposable {
   readonly store = new ChangeSetStore();
   readonly files: FileIndex;
-  readonly follower: EventsFollower;
+
+  /** Where Claude's work is read from. Never both: every step would count twice. */
+  private source: { kind: Recording; follower?: vscode.Disposable } | undefined;
+  private choosing: Promise<void> = Promise.resolve();
+  /** Sessions of the chat next to the map, which reports its own steps. */
+  private readonly chatSessions = new Set<string>();
 
   /** Change set shown on the floor. null = always the newest. */
   private selectedId: string | null = null;
   private readonly pendingFs: { kind: FsKind; path: string; at: number }[] = [];
+  private disposed = false;
   private fsTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly userSaves = new Map<string, number>();
   private readonly disposables: vscode.Disposable[] = [];
@@ -46,7 +57,6 @@ export class AgentService implements vscode.Disposable {
     private readonly state: vscode.Memento,
   ) {
     this.files = new FileIndex(folder);
-    this.follower = new EventsFollower(folder, (lines) => this.onLines(lines));
 
     const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, '**/*'));
     watcher.onDidCreate((uri) => this.onFs('create', uri));
@@ -56,7 +66,9 @@ export class AgentService implements vscode.Disposable {
     this.disposables.push(
       watcher,
       this.files,
-      this.follower,
+      vscode.workspace.onDidChangeConfiguration((e) => {
+        if (e.affectsConfiguration('agentMap.recordClaude')) void this.chooseSource();
+      }),
       this.setsChanged,
       this.hiddenChanged,
       vscode.workspace.onDidSaveTextDocument((doc) => {
@@ -64,6 +76,48 @@ export class AgentService implements vscode.Disposable {
         if (rel) this.userSaves.set(rel, Date.now());
       }),
     );
+    void this.chooseSource();
+  }
+
+  /** The hooks when they are installed, else Claude Code's own session files. Call it when that may have changed. */
+  chooseSource(): Promise<void> {
+    return (this.choosing = this.choosing.then(async () => {
+      const kind: Recording = (await hooksIn(this.folder.uri).catch(() => undefined)) ? 'hooks'
+        : vscode.workspace.getConfiguration('agentMap').get('recordClaude', true) ? 'sessions' : 'off';
+      if (this.disposed || kind === this.source?.kind) return;
+      const history = !this.source; // after a switch, the past was already read from the other one
+      this.source?.follower?.dispose();
+      this.source = { kind, follower: this.follow(kind, history) };
+      this.setsChanged.fire();
+    }));
+  }
+
+  private follow(kind: Recording, history: boolean): vscode.Disposable | undefined {
+    if (kind === 'off') return undefined;
+    if (kind === 'hooks') return new EventsFollower(this.folder, (lines) => this.onLines(lines), history);
+    const root = this.folder.uri.fsPath;
+    const home = realPath(root);
+    const relative = (file: string, cwd: string | undefined) => {
+      const abs = path.resolve(cwd ?? root, file);
+      // Claude Code uses real paths; the project may have been opened through a symbolic link.
+      return toProjectRelative(abs, root, this.otherRoots()) ?? toProjectRelative(abs, home, this.otherRoots());
+    };
+    return new TranscriptFollower(home, { relative }, (id) => this.chatSessions.has(id), (events) => {
+      let changed = false;
+      for (const e of events) if (this.store.apply(e)) changed = true;
+      if (changed) this.setsChanged.fire();
+    }, history);
+  }
+
+  /** Undefined: not known yet. */
+  recording(): boolean | undefined {
+    return this.source && this.source.kind !== 'off';
+  }
+
+  /** `own` false: it goes on elsewhere, e.g. in a terminal, and is followed like any other. */
+  ownSession(id: string, own = true): void {
+    if (own) this.chatSessions.add(id);
+    else this.chatSessions.delete(id);
   }
 
   rel(uri: vscode.Uri): string | undefined {
@@ -158,8 +212,9 @@ export class AgentService implements vscode.Disposable {
     this.fsTimer = undefined;
     const now = Date.now();
     let changed = false;
-    while (this.pendingFs.length && now - this.pendingFs[0].at >= ATTRIBUTION_DELAY_MS) {
-      const { kind, path, at } = this.pendingFs.shift()!;
+    const young = this.pendingFs.findIndex((p) => now - p.at < ATTRIBUTION_DELAY_MS);
+    // Cut out at once: another branch or a generator brings thousands.
+    for (const { kind, path, at } of this.pendingFs.splice(0, young < 0 ? this.pendingFs.length : young)) {
       const saved = this.userSaves.get(path);
       if (saved !== undefined && Math.abs(at - saved) < USER_SAVE_MS) continue;
       if (this.store.applyFs(kind, path, at)) changed = true;
@@ -172,6 +227,8 @@ export class AgentService implements vscode.Disposable {
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.source?.follower?.dispose();
     if (this.fsTimer) clearTimeout(this.fsTimer);
     this.disposables.forEach((d) => d.dispose());
   }

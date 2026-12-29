@@ -4,30 +4,52 @@ import { Worker } from 'node:worker_threads';
 import * as vscode from 'vscode';
 import type { AgentService } from './agentService';
 import { isExcluded } from './model/exclude';
+import { ChangeLog, Pace } from './flow/changes';
 import { applyAiLinks } from './flow/link';
-import { graphKey, loadGraph } from './flow/graphCache';
-import { LANG_BY_EXT } from './flow/extract';
+import { graphKey, loadSaved } from './flow/graphCache';
+import type { ScanReply, ScanRequest } from './flow/jobs';
+import { keyOfPath, relIn, rootsOf } from './flow/roots';
 import type { ScanRoot } from './flow/scan';
+import { mayMatter } from './flow/walk';
 import type { AiLink, FlowGraph } from './shared/flow';
 
 const LINKED_KEY = 'agentMap.flow.linkedFolders';
 const AI_KEY = 'agentMap.flow.aiLinks';
-/** Files change in bursts while an agent works. The rescan is cheap (cached), but not free. */
-const RESCAN_MS = 800;
 /** After the panel closed, the worker keeps the parsed files this long: reopening is then almost instant. */
 const KEEP_WORKER_MS = 5 * 60_000;
+/** Right after the start the editor and every other extension are busy too. */
+const SETTLE_MS = 4000;
+const MAX_KNOWN_KEYS = 20_000;
+/** Without limits the worker lets garbage pile up first: 700 MB instead of 280 for 10,000 files. */
+const LIMITS = { maxYoungGenerationSizeMb: 32, maxOldGenerationSizeMb: 1024 };
+
+/** A graph, and what it was made from (see graphKey). */
+interface Known {
+  key: string;
+  hash?: string;
+  /** Straight from the code, without AI links. */
+  raw: FlowGraph;
+  /** From a scan of this session, not from disk. */
+  scanned: boolean;
+}
 
 export class FlowService implements vscode.Disposable {
   private worker: Worker | undefined;
   private nextId = 1;
-  private readonly waiting = new Map<number, { resolve: (g: FlowGraph) => void; reject: (e: Error) => void }>();
+  private readonly waiting = new Map<number, { resolve: (r: Exclude<ScanReply, { error: string }>) => void; reject: (e: Error) => void }>();
   private watchers: vscode.Disposable[] = [];
   private timer: ReturnType<typeof setTimeout> | undefined;
   private freeTimer: ReturnType<typeof setTimeout> | undefined;
-  /** Straight from the code, without AI links. */
-  private raw: FlowGraph | undefined;
-  /** What `raw` was made from, see graphKey. */
-  private rawKey = '';
+  private last: Known | undefined;
+  /** `last` with the AI links. Kept, so that the same input gives the same object: see scan(). */
+  private shown: { raw: FlowGraph; graph: FlowGraph } | undefined;
+  private readonly log = new ChangeLog();
+  private readonly pace = new Pace();
+  private readonly started = Date.now();
+  /** Asked for with every file of every activity message, so worked out only when folders change. */
+  private rootList: ScanRoot[] | undefined;
+  private readonly keys = new Map<string, string | undefined>();
+  private readonly folders: vscode.Disposable;
 
   private readonly changed = new vscode.EventEmitter<void>();
   /** The graph is out of date, or the AI links changed. */
@@ -38,20 +60,22 @@ export class FlowService implements vscode.Disposable {
     readonly agent: AgentService,
   ) {
     agent.otherRoots = () => this.roots().map((r) => r.dir);
+    this.folders = vscode.workspace.onDidChangeWorkspaceFolders(() => this.foldersChanged());
+  }
+
+  private foldersChanged(): void {
+    this.rootList = undefined;
+    this.keys.clear();
+    if (this.watchers.length) this.watch(); // only while the panel is open
+    this.changed.fire();
   }
 
   /** Workspace folders plus folders linked by hand, e.g. a backend in a repository of its own. */
   roots(): ScanRoot[] {
-    const dirs = [...(vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file').map((f) => f.uri.fsPath), ...this.linked()];
-    const out: ScanRoot[] = [];
-    for (const dir of dirs) {
-      // A folder inside another one is already covered.
-      if (dirs.some((d) => d !== dir && dir.startsWith(d + path.sep)) || out.some((r) => r.dir === dir)) continue;
-      let key = path.basename(dir);
-      for (let i = 2; out.some((r) => r.key === key); i++) key = `${path.basename(dir)}-${i}`;
-      out.push({ key, dir });
-    }
-    return out;
+    return (this.rootList ??= rootsOf([
+      ...(vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file').map((f) => f.uri.fsPath),
+      ...this.linked(),
+    ]));
   }
 
   linked(): string[] {
@@ -60,8 +84,7 @@ export class FlowService implements vscode.Disposable {
 
   async setLinked(dirs: string[]): Promise<void> {
     await this.context.workspaceState.update(LINKED_KEY, [...new Set(dirs)]);
-    if (this.watchers.length) this.watch(); // only while the panel is open
-    this.changed.fire();
+    this.foldersChanged();
   }
 
   aiLinks(): AiLink[] {
@@ -70,12 +93,13 @@ export class FlowService implements vscode.Disposable {
 
   async setAiLinks(links: AiLink[]): Promise<void> {
     await this.context.workspaceState.update(AI_KEY, links);
+    this.shown = undefined;
     this.changed.fire();
   }
 
   /** The graph of the last scan, without AI links: what the AI is asked about. */
   codeGraph(): FlowGraph | undefined {
-    return this.raw;
+    return this.last?.scanned ? this.last.raw : undefined;
   }
 
   private input(): { roots: ScanRoot[]; hidden: string[]; key: string } {
@@ -89,9 +113,24 @@ export class FlowService implements vscode.Disposable {
   /** The graph of the last scan, from memory or from disk. Possibly out of date: show it only until scan() is done. */
   async lastGraph(): Promise<FlowGraph | undefined> {
     const { key } = this.input();
-    const file = this.graphFile();
-    const raw = this.raw && this.rawKey === key ? this.raw : file ? await loadGraph(file, key) : undefined;
-    return raw && applyAiLinks(raw, this.aiLinks());
+    if (this.last?.key !== key) {
+      const file = this.graphFile();
+      const saved = file && (await loadSaved(file, key));
+      if (!saved) return undefined;
+      this.last = { key, raw: saved.graph, hash: saved.hash, scanned: false };
+    }
+    return this.withAiLinks(this.last.raw);
+  }
+
+  private withAiLinks(raw: FlowGraph): FlowGraph {
+    if (this.shown?.raw !== raw) this.shown = { raw, graph: applyAiLinks(raw, this.aiLinks()) };
+    return this.shown.graph;
+  }
+
+  /** Resolves when the editor has started up. Wait for it when there is something to show already. */
+  async settled(): Promise<void> {
+    const left = this.started + SETTLE_MS - Date.now();
+    if (left > 0) await new Promise((r) => setTimeout(r, left));
   }
 
   private graphFile(): string | undefined {
@@ -99,16 +138,32 @@ export class FlowService implements vscode.Disposable {
     return dir && vscode.Uri.joinPath(dir, 'flow-graph.json').fsPath;
   }
 
+  /** The next scan looks at every file, not only at those the watcher reported. */
+  lookAtAll(): void {
+    this.log.lose();
+  }
+
+  /** Gives the same object as last time when nothing changed: then there is nothing to send to the map either. */
   async scan(): Promise<FlowGraph> {
     const { roots, hidden, key } = this.input();
     const id = this.nextId++;
-    const raw = await new Promise<FlowGraph>((resolve, reject) => {
-      this.waiting.set(id, { resolve, reject });
-      this.ensureWorker().postMessage({ id, roots, hidden, saveTo: this.graphFile() });
-    });
-    this.raw = raw;
-    this.rawKey = key;
-    return applyAiLinks(this.raw, this.aiLinks());
+    const changes = this.log.take();
+    const known = this.last?.key === key ? this.last : undefined;
+    const start = Date.now();
+    try {
+      const reply = await new Promise<Exclude<ScanReply, { error: string }>>((resolve, reject) => {
+        this.waiting.set(id, { resolve, reject });
+        const request: ScanRequest = { id, roots, hidden, changes, have: known?.hash, saveTo: this.graphFile() };
+        this.ensureWorker().postMessage(request);
+      });
+      const raw = reply.json === undefined ? known!.raw : (JSON.parse(reply.json) as FlowGraph);
+      this.last = { key, hash: reply.hash, raw, scanned: true };
+    } catch (err) {
+      this.lookAtAll(); // what the watcher reported is used up
+      throw err;
+    }
+    this.pace.scanned(changes && Date.now() - start);
+    return this.withAiLinks(this.last.raw);
   }
 
   /** File key -> path on disk, only for files inside a known folder. */
@@ -121,31 +176,38 @@ export class FlowService implements vscode.Disposable {
 
   /** Path relative to the agent's folder -> file key. */
   keyOf(rel: string): string | undefined {
-    return this.keyFor(vscode.Uri.file(path.join(this.agent.folder.uri.fsPath, rel)));
+    if (!this.keys.has(rel)) {
+      if (this.keys.size > MAX_KNOWN_KEYS) this.keys.clear();
+      this.keys.set(rel, keyOfPath(this.roots(), path.join(this.agent.folder.uri.fsPath, rel)));
+    }
+    return this.keys.get(rel);
   }
 
   keyFor(uri: vscode.Uri): string | undefined {
-    const root = this.roots().find((r) => uri.fsPath.startsWith(r.dir + path.sep));
-    return root && `${root.key}/${path.relative(root.dir, uri.fsPath).split(path.sep).join('/')}`;
+    return keyOfPath(this.roots(), uri.fsPath);
   }
 
   /** Watch for edits, only while the panel is open. */
   watch(): void {
     this.keepWorker();
     this.unwatch();
+    this.lookAtAll(); // nobody watched until now
     for (const root of this.roots()) {
       const w = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(root.dir), '**/*'));
-      const onFile = (uri: vscode.Uri) => {
-        const rel = path.relative(root.dir, uri.fsPath).split(path.sep).join('/');
-        const ext = rel.slice(rel.lastIndexOf('.') + 1);
-        // No extension may be a folder that was moved or deleted.
-        if (isExcluded(rel) || (rel.includes('.') && !LANG_BY_EXT[ext] && !/(package\.json|pubspec\.yaml|go\.mod)$/.test(rel))) return;
+      const onFile = (uri: vscode.Uri, moved: boolean) => {
+        const rel = relIn(root, uri.fsPath);
+        if (!rel || isExcluded(rel)) return;
+        const matters = mayMatter(rel);
+        // "v1.2" that comes or goes may be a folder, so it is noted, but no reason to scan at once.
+        if (moved) this.log.move(`${root.key}/${rel}`);
+        else if (matters) this.log.edit(`${root.key}/${rel}`);
+        if (!matters) return;
         this.timer ??= setTimeout(() => {
           this.timer = undefined;
           this.changed.fire();
-        }, RESCAN_MS);
+        }, this.pace.wait());
       };
-      this.watchers.push(w, w.onDidCreate(onFile), w.onDidChange(onFile), w.onDidDelete(onFile));
+      this.watchers.push(w, w.onDidCreate((u) => onFile(u, true)), w.onDidChange((u) => onFile(u, false)), w.onDidDelete((u) => onFile(u, true)));
     }
   }
 
@@ -182,12 +244,12 @@ export class FlowService implements vscode.Disposable {
 
   private ensureWorker(): Worker {
     if (this.worker) return this.worker;
-    const worker = new Worker(vscode.Uri.joinPath(this.context.extensionUri, 'dist', 'flowWorker.js').fsPath);
-    worker.on('message', (msg: { id: number; graph?: FlowGraph; error?: string }) => {
+    const worker = new Worker(vscode.Uri.joinPath(this.context.extensionUri, 'dist', 'flowWorker.js').fsPath, { resourceLimits: LIMITS });
+    worker.on('message', (msg: ScanReply) => {
       const w = this.waiting.get(msg.id);
       this.waiting.delete(msg.id);
-      if (msg.graph) w?.resolve(msg.graph);
-      else w?.reject(new Error(msg.error));
+      if ('error' in msg) w?.reject(new Error(msg.error));
+      else w?.resolve(msg);
     });
     worker.on('error', (err) => {
       if (this.worker === worker) this.worker = undefined; // a new one is started on the next scan
@@ -198,6 +260,7 @@ export class FlowService implements vscode.Disposable {
 
   dispose(): void {
     this.unwatch();
+    this.folders.dispose();
     this.freeWorker();
     this.changed.dispose();
   }

@@ -17,7 +17,7 @@ const TITLE_MAX = 90;
 const ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 /** `dir`: the real path of the folder Claude Code runs in. */
-const folderOf = (dir: string) => path.join(process.env.CLAUDE_CONFIG_DIR || path.join(homedir(), '.claude'), 'projects', dir.replace(/[^a-zA-Z0-9]/g, '-'));
+export const folderOf = (dir: string) => path.join(process.env.CLAUDE_CONFIG_DIR || path.join(homedir(), '.claude'), 'projects', dir.replace(/[^a-zA-Z0-9]/g, '-'));
 
 /** Newest first. */
 export async function pastChats(dir: string): Promise<ChatPast[]> {
@@ -83,7 +83,7 @@ export function titleOf(text: string): string {
 }
 
 /** What the user typed in this line, if it is a prompt at all. */
-function promptOf(m: Json): { text: string; images: number } | undefined {
+export function promptOf(m: Json): { text: string; images: number } | undefined {
   if (m.type !== 'user' || m.isMeta === true || m.isSidechain === true || m.isCompactSummary === true || !isObject(m.message)) return undefined;
   const content = m.message.content;
   const blocks = objects(content);
@@ -111,7 +111,7 @@ export function itemsOf(text: string, env: ToolEnv, prefix: string): ChatItem[] 
     if (prompt) {
       const id = `${prefix}user-${++n}`;
       items.set(id, { id, kind: 'user', text: prompt.text, ...(prompt.images ? { images: prompt.images } : {}) });
-    } else if (m.type === 'assistant' || m.type === 'user') take(protocol.line(JSON.stringify(m)));
+    } else if (m.type === 'assistant' || m.type === 'user') take(protocol.parsed(m));
   }
   take(protocol.close());
   return [...items.values()].slice(-MAX_ITEMS);

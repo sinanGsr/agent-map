@@ -5,7 +5,7 @@ Helps a developer who uses Claude Code stay in control of their codebase. Git sh
 ## Working agreement (read first)
 - The developer wants to **understand** this code, not just own it. Build in the stages below. **Stop after each stage**, summarize what changed and explain the key decisions and trade-offs in plain language.
 - Prefer small, readable modules over clever code. Comment the *why*, not the *what*.
-- Never add network calls, telemetry, an HTTP server or a CDN dependency. Two exceptions, asked for by the developer, both run the user's own `claude` CLI after a confirmation that names the folders: "Connect with AI" (read-only), and the chat under the map (the user's own settings and permissions decide).
+- Never add network calls, telemetry, an HTTP server or a CDN dependency. Two exceptions, asked for by the developer, both run the user's own `claude` CLI after a confirmation that names the folders: "Connect with AI" (read-only), and the chat next to the map (the user's own settings and permissions decide).
 - Never write to the user's `.claude/settings.json` (or any setting) without showing the exact change and getting confirmation in VS Code.
 
 ## Commands
@@ -33,17 +33,20 @@ Helps a developer who uses Claude Code stay in control of their codebase. Git sh
 ### Flow map (the default view, `Agent Map: Open`)
 - `src/flowPanel.ts`: panel and messaging. `src/flowService.ts`: roots (workspace + linked folders), worker, watcher, AI links. `src/views/flowCommands.ts`: "Link folder" and "Connect with AI"
 - `src/flow/` (no `vscode` import, unit-tested): `text.ts` (blank out comments/strings) → `extract.ts` (facts of one file, cached) → `resolve.ts` (imports) → `link.ts` (graph) → `groups.ts` (boxes); `paths.ts` (URL matching), `aiLinks.ts` (prompt + answer check), `scan.ts`/`worker.ts` (runs it all in a worker thread)
-- `src/sources/claudeCli.ts`: runs the user's Claude Code. `src/shared/flow.ts`: graph and message types
+- Around the scan: `walk.ts` + `disk.ts` (list and read files), `changes.ts` (what the watcher saw, how long to wait), `jobs.ts` (one scan; answers "same" when nothing changed), `sight.ts` (which files a file sees; long lists are shared), `compact.ts` + `src/model/slices.ts` (memory, long work in pieces), `roots.ts` (folders → file keys)
+- `src/sources/claudeCli.ts`: finds and runs the user's Claude Code: the newest of the terminal's and the one inside Claude's editor extension (an old one hides new models). `src/shared/flow.ts`: graph and message types
 - `webview/flow/`: `layout.ts`, `impact.ts` (pure), `main.ts` (DOM cards + SVG lines); styles in `resources/flow.css`
 
 ### Chat and the "AI agent" cursor (on the flow map)
 - `src/shared/chat.ts`: the contract. `src/chat/`: `protocol.ts` and `toolFacts.ts` (pure: Claude Code's stream-json lines → chat items and cursor steps), `session.ts` (the process), `chatService.ts` (conversation, confirmation, stop, idle end; outlives the webview)
 - `chatAlert.ts`: status bar entry and message while the map is hidden (the webview is gone then, so it cannot tell)
 - Also in `src/chat/`: `info.ts` (models and commands, asked from the CLI, never a fixed list), `history.ts` (earlier chats, read from `~/.claude/projects`), `mentions.ts`, `editorLink.ts` (open file, attachments)
-- `webview/flow/chat*.ts`, `markdown.ts`: the chat UI, styles in `resources/chat.css`
-- `chatDrop.ts`: VS Code and Cursor pass a drag to a webview only while Shift is held; we can only show a reminder.
+- `webview/flow/chat*.ts`, `markdown.ts`: the chat UI, styles in `resources/chat.css`. A column at the right of the map tab (28%, resizable, can be hidden), not a VS Code side bar: extensions cannot set the width of those. In a tab under 620 px it goes below the map
+- The map opens in the active editor group and makes other groups narrow (`FlowPanel.show`): it needs the width
+- `chatDrop.ts`: VS Code and Cursor pass a drag to a webview only while Shift is held. Pictures from the desktop are kept without Shift by stopping the event before the editor's script sees it (`isPicture`); drags from the editor's own file list never reach us without Shift.
 - The open file or selection is only offered as a button, never added by itself: that would cost tokens nobody asked for.
 - `webview/flow/agent*.ts`: `agentTarget.ts` (step → card or piece of a screen), `agentQueue.ts` (pace), `agentTrail.ts` (steps from recorded activity), `agentWords.ts` are pure; `agentFollow.ts`, `agentCursor.ts`, `agent.ts` draw. Styles in `resources/agent.css`
+- The chat starts in Claude Code's auto mode (the developer's choice). The confirmation before the first start says so; whoever weakens the default further must raise the confirmation key, so that everyone is asked again.
 - Agent Map edits nothing and adds nothing to the prompt. The cursor is computed from the event stream, so it costs no tokens.
 - If it is unclear which button an edit is about, point at the card: a wrong pointer is worse than a vague one.
 - With the hooks installed they report the chat's session too, so the chat must not feed the change sets itself (steps would double).
@@ -51,6 +54,7 @@ Helps a developer who uses Claude Code stay in control of their codebase. Git sh
 ## Core design: the flow map
 - Three bands, top to bottom: database (cylinders), backend (routes, jobs), frontend (screens). Arrows point the way data moves: read = down, write = up.
 - Links are traced function by function, not file by file. Otherwise one shared `api.ts` would connect every screen to every route.
+- A method name found in more than `MANY` files through a barrel (`load`, `build`) is followed only into classes the file names (`namedClasses`). Before, every screen got an arrow to every route.
 - ORM models count only where the file can see the model (`modelIn` in `link.ts`): a name alone is no evidence. `test/flowAccuracy.test.ts` has every arrow that was once wrong: add to it before fixing one.
 - Paths in change sets are relative to the first folder; a file of another folder is `../api/x.ts` (`toProjectRelative`).
 - Regex-based on purpose (small, all languages alike). A wrong arrow is worse than a missing one: on a tie between routes, draw nothing. Calls without a route stay visible as dashed "not found" nodes.
@@ -60,6 +64,9 @@ Helps a developer who uses Claude Code stay in control of their codebase. Git sh
 - Replay: the panel sends the current change set's `trail`; `main.ts` shows the state after step k and moves the agent cursor. Its timer exists only while playing (idle CPU stays ~0).
 - Impact (`webview/flow/impact.ts`, pure): walks the links backwards from a node, a file (`graph.owners`: file → the nodes that run it) or Claude's changed files. Always worded "may be affected". A miss is worse here than elsewhere, so tables passed to a helper by name (`usePaged('trips')`) are resolved at the caller (`tableParams` in `extract.ts`).
 - Speed: measured, the cost was painting in the webview, not our code, so a native (C++) rewrite would not help. Rules that keep it fast: camera changes go through `move()` (one update per frame, `will-change` only while moving); never set a CSS variable on `#view` or `#world` per frame (it restyles every card); no transitions on cards or lines; lit lines live in their own SVG (`#lit`); `.device` uses `content-visibility`.
+- Big maps (over 300 cards or 1,000 lines, `webview/flow/bigMap.ts`): only cards near the window are elements (`shelf.ts`); from far away everything is painted on a canvas (`picture.ts`); `visible.ts` finds what is in view. So `cardEls` holds only cards in the page: use `cardsById` to ask if a card exists and `big.element(id)` to get its element. Never loop over all cards to touch the DOM.
+- `Curve.d` is computed when read: read it only for lines that are drawn. Do not change a scene after `layout()`; its routes are kept.
+- Measure with a generated project of 10,000 files and the CPU slowed down 6 times. No step may cost "screens × files": barrel files make every file see every other one.
 - Opening: `src/flow/graphCache.ts` keeps the last graph in the extension's storage and shows it until the fresh scan arrives. The worker survives 5 minutes after the panel closes.
 - AI links are stored in `workspaceState`, drawn dashed violet with their reason, and can be removed.
 
@@ -81,8 +88,8 @@ Helps a developer who uses Claude Code stay in control of their codebase. Git sh
 5. Click opens the file. Shift-click opens `vscode.diff` against the file's state at the start of the change set (snapshot on first touch; fall back to git HEAD).
 
 ## Data sources
-- PRIMARY: Claude Code hooks (UserPromptSubmit, PreToolUse, PostToolUse, Stop). The command "Agent Map: Install Hooks" adds them to the project's `.claude/settings.json` after confirmation. The hook script is a tiny dependency-free Node script that appends one JSON line per event to `.claude/agent-map/events.jsonl` (under 50 ms). The extension follows this file.
-- FALLBACK: follow the newest transcript in `~/.claude/projects/<encoded-workspace-path>/*.jsonl` and extract tool_use events and assistant text.
+- DEFAULT: Claude Code's session files in `~/.claude/projects/<encoded path>/*.jsonl` (`src/sources/transcripts.ts` tails them, `src/model/transcript.ts` turns lines into events). On by default (`agentMap.recordClaude`), read-only, nothing to install. The chat's own sessions are skipped (`ownSession`): it reports its steps itself.
+- OPTIONAL, used instead when installed (`AgentService.chooseSource`, never both, or steps double): Claude Code hooks (UserPromptSubmit, PreToolUse, PostToolUse, Stop). The command "Agent Map: Record Claude with Hooks (Optional)" adds them to the project's `.claude/settings.json` after confirmation. The hook script is a tiny dependency-free Node script that appends one JSON line per event to `.claude/agent-map/events.jsonl` (under 50 ms). The extension follows this file.
 - `FileSystemWatcher` for create, change and delete (catches edits made outside the agent).
 - Built-in Git extension API (`vscode.git`) for HEAD and diffs.
 - Import links: cheap regex parsers (Dart, TS/JS, Python, Kotlin, Swift), pluggable. Parse lazily and only re-parse changed files.
@@ -101,4 +108,4 @@ Untouched nodes: soft, low-saturation teal→indigo by branch (never warm: warm 
 3. ✅ 3D constellation view (whole repo as a graph), agent probe + trail + ripples, lit branches, replay, follow camera, idle stop. 2D floor kept as fallback.
 4. ✅ Flow map: DB → BE → FE from the code, multi-folder, agent activity on the cards, connect with AI. Now the default view.
 5. ◐ Done on the flow map: replay, impact ("what breaks"). Still to do: unreviewed tracking, diff on shift-click.
-6. Transcript fallback, performance test on a generated 10,000-file repo, README with GIF.
+6. ✅ Transcripts (now the default source). Still to do: performance test on a generated 10,000-file repo, README with GIF.

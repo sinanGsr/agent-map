@@ -108,7 +108,7 @@ export type FlowToWebview =
       latest: string | null;
       /** Every step in order, for replay. `path` is a file key. */
       trail: TrailStep[];
-      /** The hooks are installed. Missing: not known yet. */
+      /** Claude's work outside the chat is followed too. Missing: not known yet. */
       recording?: boolean;
     }
   /** Show what depends on a file (from the editor or the Explorer). */
@@ -123,7 +123,7 @@ export type FlowFromWebview =
   | { type: 'open'; file: string; line: number }
   | { type: 'linkFolder' }
   | { type: 'connectAi' }
-  | { type: 'installHooks' }
+  | { type: 'recordingSetting' }
   | { type: 'refresh' }
   /** Open the page for reporting a project the map cannot read. */
   | { type: 'reportProject' }

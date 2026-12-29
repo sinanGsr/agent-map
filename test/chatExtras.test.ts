@@ -3,7 +3,7 @@ import { itemsOf, titleOf } from '../src/chat/history';
 import { mention, searchFiles } from '../src/chat/mentions';
 import { chatArgs } from '../src/chat/session';
 import type { ToolEnv } from '../src/chat/toolFacts';
-import { urisOf } from '../webview/flow/chatDrop';
+import { isPicture, urisOf } from '../webview/flow/chatDrop';
 import { ago, effortLabel, modelLabel, searchCommands, triggerAt } from '../webview/flow/chatModel';
 
 const env: ToolEnv = { resolve: (p) => p, fileKey: (p) => p.slice(1), shortPath: (p) => p.slice(1), exists: () => true, read: () => { throw new Error('must not read files'); } };
@@ -86,5 +86,13 @@ describe('dropped files', () => {
   it('reads what the editor puts in a drag', () => {
     expect(urisOf(data({ 'application/vnd.code.uri-list': 'file:///a/b.png\r\nfile:///a/c.ts', resourceurls: '["file:///a/b.png"]' }))).toEqual(['file:///a/b.png', 'file:///a/c.ts']);
     expect(urisOf(data({ resourceurls: 'not json', 'application/vnd.code.uri-list': 'https://x.y/z.png' }))).toEqual([]);
+  });
+  it('keeps only pictures from the desktop', () => {
+    const drag = (...items: [string, string][]) => ({ items: items.map(([kind, type]) => ({ kind, type })) }) as any;
+    expect(isPicture(drag(['file', 'image/png'], ['file', 'image/jpeg']))).toBe(true);
+    expect(isPicture(drag(['file', 'image/png'], ['file', 'text/plain']))).toBe(false);
+    expect(isPicture(drag(['string', 'text/uri-list']))).toBe(false);
+    expect(isPicture(drag())).toBe(false);
+    expect(isPicture(null)).toBe(false);
   });
 });

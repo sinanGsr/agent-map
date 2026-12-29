@@ -9,6 +9,8 @@
 // track per channel and branch off where their other ends are. The x positions never depend on y, so
 // the layout can ask for the number of tracks first and make the channels high enough.
 
+import { assignTracks, lowerBound, type Bus, type Channel } from './routeTracks';
+
 export type Span = [number, number];
 export interface Pt {
   x: number;
@@ -71,139 +73,235 @@ export interface RouteOptions {
 /** Room at the ends of a channel: a short stub above, an arrowhead below. */
 export const STUB = 12;
 
+/** One bundle: the hub, where it leads, and its x positions. Lists by channel or row are sparse arrays. */
 interface Net {
   hub: Spot;
   down: boolean;
-  ends: Set<Spot>;
+  ends: Spot[];
+  /** Channels the net runs through: the one at the hub, and the one farthest from it. */
+  first: number;
+  last: number;
   /** Per channel: the x of every vertical that meets the track, from above and from below. */
-  above: Map<number, number[]>;
-  below: Map<number, number[]>;
-  /** Per row passed: the gutter, later the exact x. */
-  pass: Map<number, number>;
-  y: Map<number, number>;
+  above: number[][];
+  below: number[][];
+  /** Per row passed: the exact x. */
+  pass: number[];
+  /** Per channel: height of its track. */
+  y: number[];
+  ports: Map<Spot, Port>;
 }
-/** How a net reaches a spot: first the point at the card, then (from a gutter) the corner beside it. */
-type Port = Pt[];
+/** Where a net reaches a spot, `dy` below its top. Coming from a gutter it turns in at `turn`. */
+interface Port {
+  x: number;
+  dy: number;
+  turn?: number;
+}
+interface NetBus extends Bus {
+  net: Net;
+}
 
 const mid = (s: { x: number; w: number }) => s.x + s.w / 2;
-const push = <K, V>(m: Map<K, V[]>, k: K, v: V) => {
-  const list = m.get(k);
+const pushAt = <T>(lists: T[][], i: number, v: T) => {
+  const list = lists[i];
   if (list) list.push(v);
-  else m.set(k, [v]);
+  else lists[i] = [v];
 };
-const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
+const mean = (...lists: (number[] | undefined)[]) => {
+  let sum = 0;
+  let n = 0;
+  for (const list of lists) if (list) for (const x of list) [sum, n] = [sum + x, n + 1];
+  return sum / n;
+};
 
 export function route(rows: Row[], spots: Map<string, Spot>, wires: Wire[], opts: RouteOptions): Routed {
+  const plan = planRoute(rows, spots, wires, opts.pitch);
+  if (opts.dry) return { paths: [], tracks: plan.tracks };
+  const path = plan.at(rows, spots);
+  return { paths: wires.map((_, i) => path(i)), tracks: plan.tracks };
+}
+
+/** All decisions that need no heights. That is nearly all the work, so the layout keeps it for drawing. */
+export interface Plan {
+  /** Tracks needed per channel. */
+  tracks: number[];
+  /** With the final heights (same spots, same x): gives the path of a wire, worked out when asked for. */
+  at(rows: Row[], spots: Map<string, Spot>): (wire: number) => Pt[];
+}
+
+export function planRoute(rows: Row[], planned: Map<string, Spot>, wires: Wire[], pitch: number): Plan {
+  // A copy, because its heights change later.
+  const spots = new Map<string, Spot>();
+  const spot = (id: string) => {
+    let s = spots.get(id);
+    if (!s) spots.set(id, (s = { ...planned.get(id)! }));
+    return s;
+  };
   const inside: number[] = [];
   const outside: number[] = [];
+  const withInner = new Set<Spot>();
   wires.forEach((w, i) => {
-    const a = spots.get(w.from)!;
-    const b = spots.get(w.to)!;
-    (a.inner && a.inner.box === b.inner?.box ? inside : outside).push(i);
+    const a = spot(w.from);
+    const b = spot(w.to);
+    if (a.inner && a.inner.box === b.inner?.box) {
+      inside.push(i);
+      withInner.add(a).add(b);
+    } else outside.push(i);
   });
   const { nets, netOf } = makeNets(spots, wires, outside);
-  const busy = rows.concat(rows.slice(0, 1)).map(() => new Taken(opts.pitch * 0.8));
-  passRows(rows, nets, busy, opts.pitch);
-  const withInner = new Set(inside.flatMap((i) => [wires[i].from, wires[i].to]));
-  const ports = placePorts(nets, busy, withInner, opts.pitch);
-  const tracks = placeTracks(rows, nets, opts.pitch);
-  if (opts.dry) return { paths: [], tracks };
-
-  const paths: Pt[][] = new Array(wires.length);
-  for (const i of outside) {
-    const net = netOf.get(i)!;
-    const from = spots.get(wires[i].from)!;
-    const end = net.hub === from ? spots.get(wires[i].to)! : from;
-    const pts = trace(net, end, ports);
-    paths[i] = tidy(net.hub === from ? pts : pts.reverse());
-  }
-  routeInside(spots, wires, inside, paths);
-  return { paths, tracks };
+  const busy = rows.concat(rows.slice(0, 1)).map(() => new Taken(pitch * 0.8));
+  passRows(rows, nets, busy, pitch);
+  placePorts(nets, busy, withInner);
+  const channels = fillChannels(rows, nets, pitch);
+  return {
+    tracks: channels.map((c) => c.tracks),
+    at(rows, placed) {
+      for (const [id, s] of spots) ({ y: s.y, inner: s.inner } = placed.get(id)!);
+      placeTracks(rows, channels, pitch);
+      const within = routeInside(spots, wires, inside);
+      return (i) => {
+        const net = netOf[i];
+        if (!net) return within.get(i)!();
+        const from = spots.get(wires[i].from)!;
+        return net.hub === from ? tidy(trace(net, spots.get(wires[i].to)!)) : tidy(trace(net, from).reverse());
+      };
+    },
+  };
 }
 
 // ---------- nets ----------
 
-function makeNets(spots: Map<string, Spot>, wires: Wire[], which: number[]): { nets: Net[]; netOf: Map<number, Net> } {
-  const degree = new Map<string, number>();
-  for (const i of which) for (const id of [wires[i].from, wires[i].to]) degree.set(`${wires[i].kind}\n${id}`, (degree.get(`${wires[i].kind}\n${id}`) ?? 0) + 1);
-  const nets = new Map<string, Net>();
-  const netOf = new Map<number, Net>();
-  for (const i of which) {
-    const { from, to, kind } = wires[i];
-    // The end with more lines is the hub: that is where a shared trunk saves the most.
-    const hub = spots.get(degree.get(`${kind}\n${to}`)! >= degree.get(`${kind}\n${from}`)! ? to : from)!;
-    const end = spots.get(hub.id === to ? from : to)!;
-    const down = end.row >= hub.row; // same row: a U through the channel below
-    const key = `${kind}\n${hub.id}\n${down}`;
-    let net = nets.get(key);
-    if (!net) nets.set(key, (net = { hub, down, ends: new Set(), above: new Map(), below: new Map(), pass: new Map(), y: new Map() }));
-    net.ends.add(end);
-    netOf.set(i, net);
+function makeNets(spots: Map<string, Spot>, wires: Wire[], which: number[]): { nets: Net[]; netOf: Net[] } {
+  // Per kind, so that a spot alone is the key: joined strings are slow with many thousands of wires.
+  const degrees = new Map<string, Map<Spot, number>>();
+  const hubs = new Map<string, Map<Spot, Net>[]>();
+  const wired = which.map((i) => ({ i, kind: wires[i].kind, from: spots.get(wires[i].from)!, to: spots.get(wires[i].to)! }));
+  for (const { kind, from, to } of wired) {
+    let degree = degrees.get(kind);
+    if (!degree) degrees.set(kind, (degree = new Map()));
+    degree.set(from, (degree.get(from) ?? 0) + 1);
+    degree.set(to, (degree.get(to) ?? 0) + 1);
   }
-  return { nets: [...nets.values()], netOf };
+  const nets: Net[] = [];
+  const netOf: Net[] = [];
+  const seen = new Map<Net, Set<Spot>>();
+  for (const { i, kind, from, to } of wired) {
+    // The end with more lines is the hub: that is where a shared trunk saves the most.
+    const degree = degrees.get(kind)!;
+    const [hub, end] = degree.get(to)! >= degree.get(from)! ? [to, from] : [from, to];
+    const down = end.row >= hub.row; // same row: a U through the channel below
+    let sides = hubs.get(kind);
+    if (!sides) hubs.set(kind, (sides = [new Map(), new Map()]));
+    let net = sides[Number(down)].get(hub);
+    if (!net) {
+      const first = down ? hub.row + 1 : hub.row;
+      net = { hub, down, ends: [], first, last: first, above: [], below: [], pass: [], y: [], ports: new Map() };
+      sides[Number(down)].set(hub, net);
+      nets.push(net);
+      seen.set(net, new Set());
+    }
+    netOf[i] = net;
+    if (seen.get(net)!.has(end)) continue;
+    seen.get(net)!.add(end);
+    net.ends.push(end);
+    const ch = channelOf(net, end);
+    net.last = down ? Math.max(net.last, ch) : Math.min(net.last, ch);
+  }
+  return { nets, netOf };
 }
 
-const firstChannel = (n: Net) => (n.down ? n.hub.row + 1 : n.hub.row);
 /** The channel an end is reached from: from above going down, from below going up or staying in the row. */
 const channelOf = (n: Net, end: Spot) => (n.down && end.row > n.hub.row ? end.row : end.row + 1);
 
 // ---------- through the rows ----------
 
+/** A gutter with the nets that want to go through it. */
+interface Gutter {
+  span: Span;
+  /** How many lines fit side by side. */
+  room: number;
+  users: { net: Net; want: number }[];
+}
+
 /** Every net takes one gutter per row it has to pass: near where it is going, but not a crowded one. */
 function passRows(rows: Row[], nets: Net[], busy: Taken[], pitch: number): void {
-  const users = new Map<string, { net: Net; row: number; want: number }[]>();
+  const gutters = rows.map((r) => r.gutters.map((span): Gutter => ({ span, room: Math.max(1, Math.floor((span[1] - span[0]) / pitch) - 1), users: [] })));
+  const mids = rows.map((r) => r.gutters.map(([a, b]) => (a + b) / 2));
   for (const net of nets) {
     const step = net.down ? 1 : -1;
-    const last = [...net.ends].reduce((m, e) => (net.down ? Math.max(m, channelOf(net, e)) : Math.min(m, channelOf(net, e))), firstChannel(net));
     let x = mid(net.hub);
-    for (let ch = firstChannel(net); ch !== last; ch += step) {
+    for (let ch = net.first; ch !== net.last; ch += step) {
       const row = net.down ? ch : ch - 1;
-      const here = [x];
-      const later: number[] = [];
+      // What the net reaches from this channel, and what it reaches from later ones.
+      let [lo, hi] = [x, x];
+      let [lo2, hi2] = [Infinity, -Infinity];
+      let sum = 0;
+      let later = 0;
       for (const e of net.ends) {
         const c = channelOf(net, e);
-        if (c === ch) here.push(mid(e));
-        else if (net.down ? c > ch : c < ch) later.push(mid(e));
+        const m = mid(e);
+        if (c === ch) {
+          if (m < lo) lo = m;
+          if (m > hi) hi = m;
+        } else if (net.down ? c > ch : c < ch) {
+          if (m < lo2) lo2 = m;
+          if (m > hi2) hi2 = m;
+          sum += m;
+          later++;
+        }
       }
-      const [lo, hi] = [Math.min(...here), Math.max(...here)];
-      const [lo2, hi2] = [Math.min(...later), Math.max(...later)];
-      const off = (v: number, a: number, b: number) => Math.max(0, a - v, v - b);
-      let best = 0;
-      let cost = Infinity;
-      rows[row].gutters.forEach(([a, b], g) => {
-        const v = (a + b) / 2;
-        const load = users.get(`${row}\n${g}`)?.length ?? 0;
-        const room = Math.max(1, Math.floor((b - a) / pitch) - 1);
-        // Inside the span of a line that is there anyway, a gutter costs nothing extra.
-        const c = off(v, lo, hi) + off(v, lo2, hi2) + Math.abs(v - x) * 0.05 + load * 8 + (load >= room ? 150 * (load - room + 1) : 0);
-        if (c < cost) [best, cost] = [g, c];
-      });
-      const [a, b] = rows[row].gutters[best];
-      push(users, `${row}\n${best}`, { net, row, want: mean(later) });
-      net.pass.set(row, best);
-      x = (a + b) / 2;
+      const g = cheapest(gutters[row], mids[row], x, lo, hi, lo2, hi2);
+      gutters[row][g].users.push({ net, want: sum / later });
+      x = mids[row][g];
     }
   }
   // Row by row from the top, so that a line that goes on in the next row can go on straight.
-  const inOrder = [...users].map(([key, list]) => ({ row: Number(key.split('\n')[0]), g: Number(key.split('\n')[1]), list })).sort((a, b) => a.row - b.row);
-  for (const { row, g, list } of inOrder) {
-    const [a, b] = rows[row].gutters[g];
-    list.sort((m, n) => m.want - n.want);
-    const gap = Math.min(pitch, (b - a) / (list.length + 1));
-    const edge = Math.min(pitch, (b - a) / 4);
-    list.forEach(({ net }, i) => {
-      const slot = (a + b) / 2 + (i - (list.length - 1) / 2) * gap;
-      const free = (x: number) => busy[row].free(x, net) && busy[row + 1].free(x, net);
-      const range: Span = [a + edge, b - edge];
-      const before = (net.above.get(row) ?? []).find((x) => x >= range[0] && x <= range[1] && free(x));
-      const x = before ?? nearest(slot, range, 1, free);
-      net.pass.set(row, x);
-      push(net.below, row, x);
-      push(net.above, row + 1, x);
-      busy[row].add(x, net);
-      busy[row + 1].add(x, net);
-    });
-  }
+  gutters.forEach((list, row) => {
+    for (const { span: [a, b], users } of list) {
+      users.sort((m, n) => m.want - n.want);
+      const gap = Math.min(pitch, (b - a) / (users.length + 1));
+      const edge = Math.min(pitch, (b - a) / 4);
+      users.forEach(({ net }, i) => {
+        const slot = (a + b) / 2 + (i - (users.length - 1) / 2) * gap;
+        const free = (x: number) => busy[row].free(x, net) && busy[row + 1].free(x, net);
+        const range: Span = [a + edge, b - edge];
+        const before = net.above[row]?.find((x) => x >= range[0] && x <= range[1] && free(x));
+        const x = before ?? nearest(slot, range, 1, free);
+        net.pass[row] = x;
+        pushAt(net.below, row, x);
+        pushAt(net.above, row + 1, x);
+        busy[row].add(x, net, false);
+        busy[row + 1].add(x, net, true);
+      });
+    }
+  });
+}
+
+/** How far v lies outside of a..b. */
+const off = (v: number, a: number, b: number) => (v < a ? a - v : v > b ? v - b : 0);
+
+/**
+ * The gutter with the least detour from x to lo..hi (this channel) and lo2..hi2 (what comes later).
+ * The detour only grows to both sides of its best point, so start there and stop when the detour
+ * alone costs more than the best gutter so far: a wide map has hundreds of gutters per row.
+ */
+function cheapest(gutters: Gutter[], mids: number[], x: number, lo: number, hi: number, lo2: number, hi2: number): number {
+  let best = 0;
+  let cost = Infinity;
+  /** False when nothing beyond this gutter can be better. */
+  const look = (g: number): boolean => {
+    const v = mids[g];
+    // Inside the span of a line that is there anyway, a gutter costs nothing extra.
+    const detour = off(v, lo, hi) + off(v, lo2, hi2) + Math.abs(v - x) * 0.05;
+    if (detour > cost + 1e-6) return false;
+    const { room, users: { length: load } } = gutters[g];
+    const c = detour + load * 8 + (load >= room ? 150 * (load - room + 1) : 0);
+    if (c < cost || (c === cost && g < best)) [best, cost] = [g, c];
+    return true;
+  };
+  const start = lowerBound(mids, x < lo2 ? Math.min(hi, lo2) : x > hi2 ? Math.max(lo, hi2) : x);
+  for (let g = start; g < mids.length && look(g); g++);
+  for (let g = start - 1; g >= 0 && look(g); g--);
+  return best;
 }
 
 /** The allowed x nearest to the wanted one, or the wanted one when everything is full. */
@@ -217,196 +315,180 @@ function nearest(x: number, [lo, hi]: Span, step: number, free: (x: number) => b
 
 /** The x positions in use in one channel, so that two nets never run on top of each other vertically. */
 class Taken {
-  private at = new Map<number, { x: number; net: unknown }[]>();
+  private at: { x: number; net: Net; above: boolean; nr: number }[][] = [];
+  private count = 0;
   constructor(private dist: number) {}
-  add(x: number, net: unknown): void {
-    push(this.at, Math.floor(x / this.dist), { x, net });
+  add(x: number, net: Net, above: boolean): void {
+    pushAt(this.at, Math.floor(x / this.dist), { x, net, above, nr: this.count++ });
   }
-  free(x: number, net: unknown): boolean {
+  free(x: number, net: Net): boolean {
     const k = Math.floor(x / this.dist);
-    for (let i = k - 1; i <= k + 1; i++) for (const t of this.at.get(i) ?? []) if (t.net !== net && Math.abs(t.x - x) < this.dist) return false;
-    return true;
+    // The middle first: whatever is in there is too close, so in a crowded channel this ends at once.
+    return !this.near(k, x, net) && !this.near(k - 1, x, net) && !this.near(k + 1, x, net);
+  }
+  private near(k: number, x: number, net: Net): boolean {
+    const list = this.at[k];
+    if (list) for (const t of list) if (t.net !== net && Math.abs(t.x - x) < this.dist) return true;
+    return false;
+  }
+  /** Where the net itself has a vertical in the range already: the free one nearest to `slot`. */
+  own(net: Net, [lo, hi]: Span, slot: number): number | undefined {
+    let best: { x: number; above: boolean; nr: number } | undefined;
+    for (let i = Math.floor(lo / this.dist); i <= Math.floor(hi / this.dist); i++) {
+      for (const t of this.at[i] ?? []) {
+        if (t.net !== net || t.x < lo || t.x > hi) continue;
+        // Equally near: lines from above first, then the older one.
+        const d = best ? Math.abs(t.x - slot) - Math.abs(best.x - slot) || Number(best.above) - Number(t.above) || t.nr - best.nr : -1;
+        if (d < 0 && this.free(t.x, net)) best = t;
+      }
+    }
+    return best?.x;
   }
 }
 
 // ---------- ports ----------
 
-const portKey = (spot: Spot, fromTop: boolean) => `${spot.id}\n${fromTop}`;
+/** The top or the bottom of a spot, with every net that ends there. */
+interface Side {
+  spot: Spot;
+  top: boolean;
+  ch: number;
+  uses: { net: Net; want: number }[];
+  /** Lines placed so far. */
+  placed: number;
+}
 
-function placePorts(nets: Net[], busy: Taken[], withInner: Set<string>, pitch: number): Map<Net, Map<string, Port>> {
-  interface Use { net: Net; spot: Spot; top: boolean; ch: number; want: number }
-  const sides = new Map<string, Use[]>();
+function placePorts(nets: Net[], busy: Taken[], withInner: Set<Spot>): void {
+  const sides: Side[] = [];
+  const known = [new Map<Spot, Side>(), new Map<Spot, Side>()];
+  const use = (spot: Spot, top: boolean, ch: number, net: Net, want: number) => {
+    let side = known[Number(top)].get(spot);
+    if (!side) {
+      side = { spot, top, ch, uses: [], placed: 0 };
+      known[Number(top)].set(spot, side);
+      sides.push(side);
+    }
+    side.uses.push({ net, want });
+  };
   for (const net of nets) {
-    const known = (ch: number) => [...(net.above.get(ch) ?? []), ...(net.below.get(ch) ?? [])];
-    const first = firstChannel(net);
-    const near = [...net.ends].filter((e) => channelOf(net, e) === first).map(mid);
-    push(sides, portKey(net.hub, !net.down), { net, spot: net.hub, top: !net.down, ch: first, want: mean([...near, ...known(first)]) });
+    const { first, hub } = net;
+    const near = net.ends.filter((e) => channelOf(net, e) === first).map(mid);
+    use(hub, !net.down, first, net, mean(near, net.above[first], net.below[first]));
     for (const spot of net.ends) {
       const ch = channelOf(net, spot);
-      const top = ch === spot.row;
-      const via = known(ch);
-      push(sides, portKey(spot, top), { net, spot, top, ch, want: ch === first || !via.length ? mid(net.hub) : mean(via) });
+      const via = ch !== first && (net.above[ch] || net.below[ch]);
+      use(spot, ch === spot.row, ch, net, via ? mean(net.above[ch], net.below[ch]) : mid(hub));
     }
   }
 
-  const out = new Map<Net, Map<string, Port>>(nets.map((n) => [n, new Map()]));
-  const meet = (u: Use, x: number) => {
-    push(u.top ? u.net.below : u.net.above, u.ch, x);
-    busy[u.ch].add(x, u.net);
+  const meet = ({ top, ch }: Side, net: Net, x: number) => {
+    pushAt(top ? net.below : net.above, ch, x);
+    busy[ch].add(x, net, !top);
   };
 
   // Cards behind other cards of their box: down a gutter of the box, then in from the side.
-  const lanes = new Map<string, Use[]>();
-  const direct: Use[][] = [];
-  for (const uses of sides.values()) {
-    const { spot, top } = uses[0];
+  const lanes = new Map<string, { side: Side; net: Net }[]>();
+  const direct: Side[] = [];
+  for (const side of sides) {
+    const { spot: { inner }, top, uses } = side;
     uses.sort((a, b) => a.want - b.want);
-    if (!spot.inner || (top ? spot.inner.openTop : spot.inner.openBottom)) direct.push(uses);
+    if (!inner || (top ? inner.openTop : inner.openBottom)) {
+      direct.push(side);
+      continue;
+    }
     // Lines from above come in on the left of a card, lines from below on the right.
-    else for (const u of uses) push(lanes, `${spot.inner.box}\n${top ? spot.inner.col : spot.inner.col + 1}`, u);
+    const key = `${inner.box}\n${top ? inner.col : inner.col + 1}`;
+    let lane = lanes.get(key);
+    if (!lane) lanes.set(key, (lane = []));
+    for (const { net } of uses) lane.push({ side, net });
   }
-  const heights = new Map<string, number>();
   for (const uses of lanes.values()) {
-    const { inner } = uses[0].spot;
-    const mine = [...new Set(uses.map((u) => u.net))];
-    uses.forEach((u) => {
-      const [a, b] = inner!.gutters[u.top ? u.spot.inner!.col : u.spot.inner!.col + 1];
+    const place = new Map<Net, number>();
+    for (const { net } of uses) if (!place.has(net)) place.set(net, place.size + 1);
+    const { gutters } = uses[0].side.spot.inner!;
+    for (const { side, net } of uses) {
+      const { spot, top } = side;
       // Each half of a gutter serves the cards next to it, with room for the arrowhead.
-      const k = u.top ? u.spot.inner!.col : u.spot.inner!.col + 1;
-      const m = k === 0 || k === inner!.gutters.length - 1 ? (u.top ? a + 2 : b - 2) : (a + b) / 2;
-      const [lo, hi] = u.top ? [m, Math.max(m + 1, b - 9)] : [Math.min(m - 1, a + 9), m];
-      const x = lo + ((hi - lo) * (mine.indexOf(u.net) + 1)) / (mine.length + 1);
-      const key = portKey(u.spot, u.top);
-      const n = sides.get(key)!.length;
-      const i = heights.get(key) ?? 0;
-      heights.set(key, i + 1);
-      const y = u.spot.y + Math.min(u.spot.h, 120) * (0.25 + (0.5 * (i + 1)) / (n + 1));
-      out.get(u.net)!.set(key, [{ x: u.top ? u.spot.x : u.spot.x + u.spot.w, y }, { x, y }]);
-      meet(u, x);
-    });
+      const k = top ? spot.inner!.col : spot.inner!.col + 1;
+      const [a, b] = gutters[k];
+      const m = k === 0 || k === gutters.length - 1 ? (top ? a + 2 : b - 2) : (a + b) / 2;
+      const [lo, hi] = top ? [m, Math.max(m + 1, b - 9)] : [Math.min(m - 1, a + 9), m];
+      const turn = lo + ((hi - lo) * place.get(net)!) / (place.size + 1);
+      const dy = Math.min(spot.h, 120) * (0.25 + (0.5 * ++side.placed) / (side.uses.length + 1));
+      net.ports.set(spot, { x: top ? spot.x : spot.x + spot.w, dy, turn });
+      meet(side, net, turn);
+    }
   }
 
   // Everything else: side by side along the edge, in the order of where the lines lead.
   // Crowded cards first, single lines can then line up with them and become straight.
-  direct.sort((a, b) => b.length - a.length || b[0].net.ends.size - a[0].net.ends.size);
-  for (const uses of direct) {
-    const { spot, top } = uses[0];
+  direct.sort((a, b) => b.uses.length - a.uses.length || b.uses[0].net.ends.length - a.uses[0].net.ends.length);
+  for (const side of direct) {
+    const { spot, top, ch, uses } = side;
     const lo = spot.x + Math.min(14, spot.w * 0.12);
     // The right part belongs to lines that stay in the box.
-    const hi = spot.x + spot.w * (withInner.has(spot.id) ? 0.62 : 1) - Math.min(14, spot.w * 0.12);
+    const hi = spot.x + spot.w * (withInner.has(spot) ? 0.62 : 1) - Math.min(14, spot.w * 0.12);
     const gap = (hi - lo) / uses.length;
-    uses.forEach((u, i) => {
+    uses.forEach(({ net }, i) => {
       const range: Span = uses.length === 1 ? [lo, hi] : [lo + gap * i, lo + gap * (i + 1)];
       const slot = (range[0] + range[1]) / 2;
-      const straight = [...(u.net.above.get(u.ch) ?? []), ...(u.net.below.get(u.ch) ?? [])]
-        .filter((x) => x >= range[0] && x <= range[1] && busy[u.ch].free(x, u.net))
-        .sort((a, b) => Math.abs(a - slot) - Math.abs(b - slot))[0];
-      const x = straight ?? nearest(slot, range, 1, (v) => busy[u.ch].free(v, u.net));
-      out.get(u.net)!.set(portKey(spot, top), [{ x, y: top ? spot.y : spot.y + spot.h }]);
-      meet(u, x);
+      const x = busy[ch].own(net, range, slot) ?? nearest(slot, range, 1, (v) => busy[ch].free(v, net));
+      net.ports.set(spot, { x, dy: top ? 0 : spot.h });
+      meet(side, net, x);
     });
   }
-  return out;
 }
 
 // ---------- tracks ----------
 
-interface Bus {
-  net: Net;
-  lo: number;
-  hi: number;
-  up: number[];
-  down: number[];
-}
-/** Above this many lines in one channel nobody can follow single ones, so do not spend time on their order. */
-const SORT_MAX = 90;
-
-function placeTracks(rows: Row[], nets: Net[], pitch: number): number[] {
-  const tracks: number[] = [];
-  const channels = new Map<number, Bus[]>();
+/** What runs in each channel, and on which track. */
+function fillChannels(rows: Row[], nets: Net[], pitch: number): Channel<NetBus>[] {
+  const buses: NetBus[][] = [...Array(rows.length + 1)].map(() => []);
+  const up = (a: number, b: number) => a - b;
   for (const net of nets) {
-    for (const ch of new Set([...net.above.keys(), ...net.below.keys()])) {
-      const up = net.above.get(ch) ?? [];
-      const down = net.below.get(ch) ?? [];
-      const all = [...up, ...down];
-      const bus = { net, up, down, lo: Math.min(...all), hi: Math.max(...all) };
-      if (bus.hi - bus.lo > 0.5) push(channels, ch, bus);
+    for (let ch = Math.min(net.first, net.last); ch <= Math.max(net.first, net.last); ch++) {
+      const above = [...(net.above[ch] ?? [])].sort(up);
+      const below = [...(net.below[ch] ?? [])].sort(up);
+      const lo = Math.min(above[0] ?? Infinity, below[0] ?? Infinity);
+      const hi = Math.max(above[above.length - 1] ?? -Infinity, below[below.length - 1] ?? -Infinity);
+      if (hi - lo > 0.5) buses[ch].push({ net, up: above, down: below, lo, hi });
     }
   }
-  for (let ch = 0; ch <= rows.length; ch++) {
-    const buses = channels.get(ch) ?? [];
-    const order = sortBuses(buses, pitch);
-    // A track is reused as soon as the lines on it do not touch.
-    const at: number[] = [];
-    order.forEach((b, i) => {
-      let t = 0;
-      for (let j = 0; j < i; j++) if (at[j] >= t && order[j].lo < b.hi + pitch && b.lo < order[j].hi + pitch) t = at[j] + 1;
-      at.push(t);
-    });
-    const n = (tracks[ch] = at.reduce((m, t) => Math.max(m, t + 1), 0));
+  return buses.map((list) => assignTracks(list, pitch));
+}
+
+/** Heights of the tracks, once the channels have theirs. */
+function placeTracks(rows: Row[], channels: Channel<NetBus>[], pitch: number): void {
+  channels.forEach(({ order, at, tracks: n }, ch) => {
     const above = rows[ch - 1];
     const lo = (above ? above.y + above.h : (rows[0]?.y ?? 0) - 40) + STUB;
     const hi = rows[ch] ? rows[ch].y - Math.max(STUB + 4, rows[ch].clear ?? 0) : lo + n * pitch;
     const gap = Math.min(pitch, (hi - lo) / Math.max(1, n));
-    order.forEach((b, i) => b.net.y.set(ch, (lo + hi) / 2 + (at[i] - (n - 1) / 2) * gap));
-  }
-  return tracks;
-}
-
-/** Crossings when `a` runs above `b`: b's lines from above cut a, a's lines to below cut b. */
-function crossings(a: Bus, b: Bus, pitch: number): number {
-  let n = 0;
-  for (const x of b.up) if (x > a.lo && x < a.hi) n++;
-  for (const x of a.down) if (x > b.lo && x < b.hi) n++;
-  // Worse than a crossing: running on top of each other.
-  for (const x of a.down) for (const y of b.up) if (Math.abs(x - y) < pitch / 2) n += 20;
-  return n;
-}
-
-function sortBuses(buses: Bus[], pitch: number): Bus[] {
-  const order = [...buses].sort((a, b) => a.hi - a.lo - (b.hi - b.lo) || a.lo - b.lo);
-  if (order.length > SORT_MAX) return order;
-  const cost = order.map((a) => order.map((b) => (a === b ? 0 : crossings(a, b, pitch))));
-  const at = order.map((_, i) => i);
-  // Take out one line at a time and put it back where it crosses the least.
-  for (let round = 0, better = true; better && round < 6; round++) {
-    better = false;
-    for (let i = 0; i < at.length; i++) {
-      const [me] = at.splice(i, 1);
-      let now = at.reduce((s, o) => s + cost[me][o], 0);
-      let best = now;
-      let pos = 0;
-      let old = now;
-      at.forEach((o, j) => {
-        now += cost[o][me] - cost[me][o];
-        if (j + 1 === i) old = now;
-        if (now < best) [best, pos] = [now, j + 1];
-      });
-      if (best < old) better = true;
-      else pos = i;
-      at.splice(pos, 0, me);
-    }
-  }
-  return at.map((i) => order[i]);
+    order.forEach((b, i) => (b.net.y[ch] = (lo + hi) / 2 + (at[i] - (n - 1) / 2) * gap));
+  });
 }
 
 // ---------- points ----------
 
-function trace(net: Net, end: Spot, ports: Map<Net, Map<string, Port>>): Pt[] {
-  const mine = ports.get(net)!;
-  const start = mine.get(portKey(net.hub, !net.down))!;
+/** From the hub to one of the ends. */
+function trace(net: Net, end: Spot): Pt[] {
+  const { hub, ports } = net;
+  const start = ports.get(hub)!;
+  const stop = ports.get(end)!;
   const goal = channelOf(net, end);
-  const stop = mine.get(portKey(end, goal === end.row))!;
-  const pts = [...start];
-  let x = start[start.length - 1].x;
-  for (let ch = firstChannel(net); ; ch += net.down ? 1 : -1) {
-    const next = ch === goal ? stop[stop.length - 1].x : net.pass.get(net.down ? ch : ch - 1)!;
-    const y = net.y.get(ch);
+  const pts: Pt[] = [{ x: start.x, y: hub.y + start.dy }];
+  let x = start.turn ?? start.x;
+  if (start.turn !== undefined) pts.push({ x, y: hub.y + start.dy });
+  for (let ch = net.first; ; ch += net.down ? 1 : -1) {
+    const next = ch === goal ? (stop.turn ?? stop.x) : net.pass[net.down ? ch : ch - 1];
+    const y = net.y[ch];
     if (y !== undefined) pts.push({ x, y }, { x: next, y });
     x = next;
     if (ch === goal) break;
   }
-  return [...pts, ...[...stop].reverse()];
+  if (stop.turn !== undefined) pts.push({ x, y: end.y + stop.dy });
+  pts.push({ x: stop.x, y: end.y + stop.dy });
+  return pts;
 }
 
 /** Drop points that change nothing. */
@@ -426,20 +508,21 @@ function tidy(pts: Pt[]): Pt[] {
 // ---------- inside one box ----------
 
 /** Links between cards of one box use the strips between its lines of cards. */
-function routeInside(spots: Map<string, Spot>, wires: Wire[], which: number[], paths: Pt[][]): void {
+function routeInside(spots: Map<string, Spot>, wires: Wire[], which: number[]): Map<number, () => Pt[]> {
+  const out = new Map<number, () => Pt[]>();
   // One lane per source card in every strip, so that the links of one card stay together.
-  const lanes = new Map<string, string[]>();
-  const strip = (s: Spot, line: number, hub: string) => {
+  const lanes = new Map<string, Map<Spot, number>>();
+  const strip = (s: Spot, line: number, hub: Spot) => {
     const key = `${s.inner!.box}\n${line}`;
-    const list = lanes.get(key) ?? [];
-    if (!list.includes(hub)) push(lanes, key, hub);
+    let all = lanes.get(key);
+    if (!all) lanes.set(key, (all = new Map()));
+    if (!all.has(hub)) all.set(hub, all.size + 1);
+    // Asked for later, when all lanes of the strip are known.
     return () => {
-      const all = lanes.get(key)!;
       const { top, pitch, gapBelow } = s.inner!;
-      return top + line * pitch - gapBelow + (gapBelow * (all.indexOf(hub) + 1)) / (all.length + 1);
+      return top + line * pitch - gapBelow + (gapBelow * all.get(hub)!) / (all.size + 1);
     };
   };
-  const later: (() => void)[] = [];
   for (const i of which) {
     const a = spots.get(wires[i].from)!;
     const b = spots.get(wires[i].to)!;
@@ -447,15 +530,15 @@ function routeInside(spots: Map<string, Spot>, wires: Wire[], which: number[], p
     const right = b.x > a.x;
     if (p.line === q.line && Math.abs(p.col - q.col) === 1) {
       const y = a.y + Math.min(a.h, b.h) * (right ? 0.42 : 0.66);
-      paths[i] = [{ x: right ? a.x + a.w : a.x, y }, { x: right ? b.x : b.x + b.w, y }];
+      out.set(i, () => [{ x: right ? a.x + a.w : a.x, y }, { x: right ? b.x : b.x + b.w, y }]);
       continue;
     }
     const [u, l] = p.line <= q.line ? [a, b] : [b, a];
     const flat = p.line === q.line;
-    const y1 = strip(u, u.inner!.line + 1, a.id);
+    const y1 = strip(u, u.inner!.line + 1, a);
     const far = l.inner!.line > u.inner!.line + 1;
-    const y2 = far ? strip(l, l.inner!.line, a.id) : y1;
-    later.push(() => {
+    const y2 = far ? strip(l, l.inner!.line, a) : y1;
+    out.set(i, () => {
       // Out at one place and in at another, so that arrows and plain ends do not mix.
       const x1 = u.x + u.w * (u === a ? 0.76 : 0.88);
       const x2 = l.x + l.w * (l === a ? 0.76 : 0.88);
@@ -465,28 +548,34 @@ function routeInside(spots: Map<string, Spot>, wires: Wire[], which: number[], p
         pts.push({ x: (g1 + g2) / 2, y: y1() }, { x: (g1 + g2) / 2, y: y2() });
       }
       pts.push({ x: x2, y: y2() }, { x: x2, y: flat ? l.y + l.h : l.y });
-      paths[i] = tidy(u === a ? pts : pts.reverse());
+      return tidy(u === a ? pts : pts.reverse());
     });
   }
-  later.forEach((f) => f());
+  return out;
 }
 
 // ---------- drawing ----------
 
-const r1 = (n: number) => Math.round(n * 10) / 10;
+/** One decimal. From whole numbers, because writing fractions as text is most of the work for a path. */
+const r1 = (n: number): string => {
+  const t = Math.round(n * 10);
+  const last = t % 10;
+  return t < 0 || !last ? `${t / 10}` : `${(t - last) / 10}.${last}`;
+};
 
 /** SVG path with rounded corners. */
 export function toPath(pts: Pt[], radius: number): string {
   let d = `M${r1(pts[0].x)} ${r1(pts[0].y)}`;
   for (let i = 1; i < pts.length - 1; i++) {
-    const [a, b, c] = [pts[i - 1], pts[i], pts[i + 1]];
+    const a = pts[i - 1];
+    const b = pts[i];
+    const c = pts[i + 1];
     // Every piece is horizontal or vertical, so this is its length.
     const l1 = Math.abs(b.x - a.x) + Math.abs(b.y - a.y);
     const l2 = Math.abs(c.x - b.x) + Math.abs(c.y - b.y);
     const r = Math.min(radius, l1 / 2, l2 / 2);
-    const p = { x: b.x + ((a.x - b.x) * r) / l1, y: b.y + ((a.y - b.y) * r) / l1 };
-    const q = { x: b.x + ((c.x - b.x) * r) / l2, y: b.y + ((c.y - b.y) * r) / l2 };
-    d += `L${r1(p.x)} ${r1(p.y)}Q${r1(b.x)} ${r1(b.y)} ${r1(q.x)} ${r1(q.y)}`;
+    d += `L${r1(b.x + ((a.x - b.x) * r) / l1)} ${r1(b.y + ((a.y - b.y) * r) / l1)}`;
+    d += `Q${r1(b.x)} ${r1(b.y)} ${r1(b.x + ((c.x - b.x) * r) / l2)} ${r1(b.y + ((c.y - b.y) * r) / l2)}`;
   }
   const z = pts[pts.length - 1];
   return `${d}L${r1(z.x)} ${r1(z.y)}`;

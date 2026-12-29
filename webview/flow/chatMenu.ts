@@ -1,4 +1,4 @@
-// A button that opens a menu above it. Used for the mode, the model, "+" and earlier chats.
+// A button that opens a menu. Used for the mode, the model, "+" and earlier chats.
 import { icon } from './chatIcons';
 import { fill, h, type Child } from './dom';
 
@@ -21,14 +21,13 @@ export interface MenuOptions {
   opened?(): void;
   /** Focus goes back to the text after a choice. */
   picked(): void;
-  right?: boolean;
 }
 
 export function createMenu(o: MenuOptions): Menu {
   const { button } = o;
   button.setAttribute('aria-haspopup', 'menu');
   button.setAttribute('aria-expanded', 'false');
-  const menu = h('div', { class: `c-menu${o.right ? ' right' : ''}`, role: 'menu', 'aria-label': o.label });
+  const menu = h('div', { class: 'c-menu', role: 'menu', 'aria-label': o.label });
   menu.hidden = true;
   const el = h('div', { class: 'c-picker' }, button, menu);
   const items = () => [...menu.querySelectorAll<HTMLButtonElement>('button:enabled')];

@@ -2,7 +2,7 @@
 import { IMAGE_MAX_BYTES, type ChatFromWebview, type ChatImage, type ChatInfo, type ChatPast, type ChatStatus, type ChatToWebview } from '../../src/shared/chat';
 import { icon } from './chatIcons';
 import { createMenu, type MenuRow } from './chatMenu';
-import { ago, effortLabel, effortName, modelInUse, modelLabel, MODES, searchCommands } from './chatModel';
+import { ago, effortLabel, effortName, modelInUse, modelLabel, modelName as nameOf, MODES, searchCommands } from './chatModel';
 import { commandRows, createSuggest } from './chatSuggest';
 import { fill, h } from './dom';
 
@@ -25,7 +25,7 @@ export interface Composer {
 }
 
 export function createComposer(host: ComposerHost, draft: string): Composer {
-  let status: ChatStatus = { busy: false, mode: 'settings', model: '', effort: '' };
+  let status: ChatStatus = { busy: false, mode: 'auto', model: '', effort: '' };
   let info: ChatInfo | null = null;
   let past: ChatPast[] | null = null;
   let images: ChatImage[] = [];
@@ -71,9 +71,13 @@ export function createComposer(host: ComposerHost, draft: string): Composer {
     typed();
     text.focus();
   }
+  let grownFor = '';
   /** As high as its text; CSS sets the limit. (`field-sizing` does this, but VS Code 1.90 lacks it.) */
-  function grow(): void {
-    text.style.height = 'auto';
+  function grow(anew = false): void {
+    // Only shrinking needs a fresh start, which lays out the box and the conversation above it once more.
+    // Typing at the end is never that, except the first letter: it takes the place of the hint, which may be higher.
+    if (anew || !grownFor || !text.value.startsWith(grownFor)) text.style.height = 'auto';
+    grownFor = text.value;
     text.style.height = `${text.scrollHeight}px`;
   }
   text.addEventListener('input', () => {
@@ -161,27 +165,31 @@ export function createComposer(host: ComposerHost, draft: string): Composer {
 
   const modeName = h('span');
   const mode = createMenu({
-    button: chip('c-mode', modeName, icon('chevron')), label: 'Mode', picked: focus, right: true,
+    button: chip('c-mode', modeName, icon('chevron')), label: 'Mode', picked: focus,
     rows: () => MODES.filter((m) => m.mode !== 'auto' || modelInUse(info, status)?.auto !== false).map((m) => ({ name: m.name, hint: m.hint, checked: m.mode === status.mode, pick: () => host.post({ type: 'chatMode', mode: m.mode }) })),
   });
 
   const modelName = h('span');
   const model = createMenu({
-    button: chip('c-mode c-model', modelName, icon('chevron')), label: 'Model', picked: focus, right: true, opened: askInfo,
+    button: chip('c-mode c-model', modelName, icon('chevron')), label: 'Model', picked: focus, opened: askInfo,
     rows: () => {
       if (!info) return [{ heading: 'Asking Claude Code for your models…' }];
       const pick = (value: string) => () => host.post({ type: 'chatModel', model: value });
       return [
         { heading: 'Model' },
         { name: 'Use my settings', hint: 'The model set in your Claude Code', checked: !status.model, pick: pick('') },
-        ...info.models.map((m): MenuRow => ({ name: m.name, hint: m.hint, checked: m.value === status.model, pick: pick(m.value) })),
+        ...info.models.map((m): MenuRow => {
+          // "Default" keeps its name, or there would be two rows called Opus 5.6.
+          const { name, hint } = m.value === 'default' ? m : nameOf(m);
+          return { name, hint, checked: m.value === status.model, pick: pick(m.value) };
+        }),
       ];
     },
   });
 
   const effortNameEl = h('span');
   const effort = createMenu({
-    button: chip('c-mode', effortNameEl, icon('chevron')), label: 'Effort', picked: focus, right: true,
+    button: chip('c-mode', effortNameEl, icon('chevron')), label: 'Effort', picked: focus,
     rows: () => {
       const pick = (value: string) => () => host.post({ type: 'chatEffort', effort: value });
       return [
@@ -195,7 +203,7 @@ export function createComposer(host: ComposerHost, draft: string): Composer {
   const attach = createMenu({
     button: chip('c-tool', icon('add')), label: 'Add', picked: focus,
     rows: () => [
-      { name: 'Attach image or file…', hint: 'Or paste an image, or drop it with Shift held', pick: () => host.post({ type: 'chatAttach' }) },
+      { name: 'Attach image or file…', hint: 'Or paste or drop an image', pick: () => host.post({ type: 'chatAttach' }) },
       { name: 'Mention a file', hint: 'Or type @', pick: () => { insertTrigger('@'); } },
       { name: 'Continue in terminal', hint: 'For what only works there, such as /login or /mcp', disabled: status.busy, pick: () => host.post({ type: 'chatTerminal' }) },
     ],
@@ -216,7 +224,7 @@ export function createComposer(host: ComposerHost, draft: string): Composer {
   }
 
   const history = createMenu({
-    button: chip('c-tool', icon('clock')), label: 'Earlier chats', picked: focus, right: true,
+    button: chip('c-tool', icon('clock')), label: 'Earlier chats', picked: focus,
     opened: () => host.post({ type: 'chatPast' }),
     rows: () => {
       if (!past) return [{ heading: 'Looking for earlier chats…' }];
@@ -242,8 +250,9 @@ export function createComposer(host: ComposerHost, draft: string): Composer {
     host.post({ type: 'chatStop' });
     text.focus(); // the button goes away
   } }, icon('stop'));
-  const box = h('div', { class: 'c-box' }, suggest.el, chips, text, note, h('div', { class: 'c-tools' },
-    attach.el, commands, mentionEditor, h('span', { class: 'c-gap' }), meter, mode.el, model.el, effort.el, stop, send));
+  const box = h('div', { class: 'c-box' }, suggest.el, chips, text, note, 
+    h('div', { class: 'c-tools' }, attach.el, commands, mentionEditor, h('span', { class: 'c-gap' }), meter),
+    h('div', { class: 'c-tools' }, mode.el, model.el, effort.el, h('span', { class: 'c-gap' }), stop, send));
   // The whole box looks like the text field, so a click anywhere in it starts typing.
   box.addEventListener('mousedown', (e) => {
     if ((e.target as Element).closest('button, textarea, .c-menu')) return;
@@ -254,7 +263,7 @@ export function createComposer(host: ComposerHost, draft: string): Composer {
   new ResizeObserver(() => {
     if (text.clientWidth === width) return; // our own change of the height
     width = text.clientWidth;
-    requestAnimationFrame(grow); // not in here: that would be a loop of resizes
+    requestAnimationFrame(() => grow(true)); // not in here: that would be a loop of resizes
   }).observe(text);
 
   function draw(): void {

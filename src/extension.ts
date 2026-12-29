@@ -5,12 +5,14 @@ import { ChatService } from './chat/chatService';
 import { FlowPanel } from './flowPanel';
 import { FlowService } from './flowService';
 import { MapPanel } from './mapPanel';
+import { lookInEditorExtension } from './sources/claudeCli';
 import { installHooks, removeHooks } from './sources/hooks/installHooks';
 import { registerChangeSetsView } from './views/changeSetsView';
 import { registerHiddenCommands } from './views/hiddenCommands';
 
 // Activated after the editor has finished starting (onStartupFinished), so it does not slow that down.
 export function activate(context: vscode.ExtensionContext): void {
+  lookInEditorExtension(() => vscode.extensions.getExtension('anthropic.claude-code')?.extensionPath);
   const folder = vscode.workspace.workspaceFolders?.[0];
   // Cheap to construct: it only sets up watchers and reads the tail of the event log (async).
   const service = folder ? new AgentService(folder, context.workspaceState) : undefined;
@@ -41,8 +43,8 @@ export function activate(context: vscode.ExtensionContext): void {
       FlowPanel.refresh();
       MapPanel.refresh();
     }),
-    vscode.commands.registerCommand('agentMap.installHooks', () => installHooks(context).finally(() => FlowPanel.recordingChanged())),
-    vscode.commands.registerCommand('agentMap.removeHooks', () => removeHooks(context).finally(() => FlowPanel.recordingChanged())),
+    vscode.commands.registerCommand('agentMap.installHooks', () => installHooks(context).finally(() => service?.chooseSource())),
+    vscode.commands.registerCommand('agentMap.removeHooks', () => removeHooks(context).finally(() => service?.chooseSource())),
     vscode.commands.registerCommand('agentMap.selectChangeSet', (id: string) => {
       service?.select(id);
       if (flow && chat) FlowPanel.show(context, flow, chat); // the click promises to show it

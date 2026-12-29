@@ -20,17 +20,34 @@ export interface AgentTarget {
 /** A file used by more nodes than this is shared plumbing: an edit there says nothing about one screen. */
 const MAX_OWNERS = 6;
 
+/** Asked for every file of a prompt, again and again: looking through all nodes each time is slow on a big map. */
+const indexes = new WeakMap<FlowGraph, { ids: Set<string>; byFile: Map<string, string[]> }>();
+function indexOf(graph: FlowGraph) {
+  let index = indexes.get(graph);
+  if (!index) {
+    index = { ids: new Set(graph.nodes.map((n) => n.id)), byFile: new Map() };
+    for (const n of graph.nodes) {
+      if (n.kind === 'table') continue;
+      const list = index.byFile.get(n.file);
+      if (list) list.push(n.id);
+      else index.byFile.set(n.file, [n.id]);
+    }
+    indexes.set(graph, index);
+  }
+  return index;
+}
+
 /** Nodes that run a file and exist in this graph. */
 function ownersOf(graph: FlowGraph, file: string): string[] {
   const list = graph.owners[file];
   if (!list) return [];
-  const known = new Set(graph.nodes.map((n) => n.id));
-  return [...new Set(list.map((i) => graph.ownerIds[i]))].filter((id) => known.has(id));
+  const { ids } = indexOf(graph);
+  return [...new Set(list.map((i) => graph.ownerIds[i]))].filter((id) => ids.has(id));
 }
 
 /** The cards a file belongs to. */
 export function nodesTouched(graph: FlowGraph, file: string): string[] {
-  const own = graph.nodes.filter((n) => n.file === file && n.kind !== 'table').map((n) => n.id);
+  const own = indexOf(graph).byFile.get(file) ?? [];
   // A route file holds many routes: owners knows which node depends on what, the file itself does not.
   if (own.length === 1) return own;
   const owners = ownersOf(graph, file);

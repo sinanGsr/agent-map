@@ -2,9 +2,8 @@
 import * as vscode from 'vscode';
 import type { ChatService } from './chat/chatService';
 import type { FlowService } from './flowService';
-import type { FlowFromWebview, FlowToWebview } from './shared/flow';
+import type { FlowFromWebview, FlowGraph, FlowToWebview } from './shared/flow';
 import type { FileState } from './shared/messages';
-import { hooksIn } from './sources/hooks/installHooks';
 import { connectWithAi, linkFolder } from './views/flowCommands';
 
 const ACTIVITY_DEBOUNCE_MS = 150;
@@ -24,21 +23,33 @@ export class FlowPanel {
   private scanning = false;
   /** Something changed during a scan, or while the tab was hidden. */
   private stale = true;
-  /** The webview has no graph yet. */
-  private blank = true;
+  /** The graph the webview has. */
+  private shown: FlowGraph | undefined;
+  /** The webview says that the scan failed. Only a graph clears that. */
+  private failed = false;
+  /** The last activity message, to not send it twice. */
+  private activity = '';
   private timer: ReturnType<typeof setTimeout> | undefined;
   private disposed = false;
   /** Waiting to be shown until the webview has a graph. */
   private impactFile: string | undefined;
 
+  /** The map took the whole editor area although there are other groups. */
+  private tookAll = false;
+
   static show(context: vscode.ExtensionContext, service: FlowService, chat: ChatService, preserveFocus = false): void {
     if (FlowPanel.current) return FlowPanel.current.panel.reveal(undefined, preserveFocus);
-    const panel = vscode.window.createWebviewPanel('agentMapFlow', 'Agent Map', { viewColumn: vscode.ViewColumn.Beside, preserveFocus }, {
+    const panel = vscode.window.createWebviewPanel('agentMapFlow', 'Agent Map', { viewColumn: vscode.ViewColumn.Active, preserveFocus }, {
       enableScripts: true,
       retainContextWhenHidden: false, // torn down when hidden: zero cost in the background
       localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'dist'), vscode.Uri.joinPath(context.extensionUri, 'resources')],
     });
     FlowPanel.current = new FlowPanel(panel, context, service, chat);
+    // The map and the chat need the width. Other groups are made narrow, not closed: a click brings them back.
+    if (vscode.window.tabGroups.all.length > 1) {
+      FlowPanel.current.tookAll = true;
+      void vscode.commands.executeCommand('workbench.action.minimizeOtherEditors').then(undefined, () => {});
+    }
   }
 
   /** Open the map and show which screens and routes depend on a file. */
@@ -52,12 +63,8 @@ export class FlowPanel {
   }
 
   static refresh(): void {
+    FlowPanel.current?.service.lookAtAll();
     FlowPanel.current?.markStale();
-  }
-
-  /** Recording was turned on or off. */
-  static recordingChanged(): void {
-    void FlowPanel.current?.sendActivity();
   }
 
   private constructor(
@@ -80,8 +87,8 @@ export class FlowPanel {
       service.agent.onDidChangeSets(() => {
         this.timer ??= setTimeout(() => {
           this.timer = undefined;
-          void this.sendActivity();
-        }, ACTIVITY_DEBOUNCE_MS);
+          this.sendActivity();
+        }, ACTIVITY_DEBOUNCE_MS + (service.agent.selected()?.steps.length ?? 0) / 10); // the whole trail is sent each time
       }),
       panel.onDidDispose(() => this.dispose()),
     );
@@ -91,7 +98,9 @@ export class FlowPanel {
     switch (msg.type) {
       case 'ready':
         this.ready = true;
-        this.blank = true;
+        this.shown = undefined;
+        this.failed = false;
+        this.activity = '';
         for (const m of this.chat.snapshot()) this.post(m);
         this.markStale(); // a fresh webview has nothing
         break;
@@ -99,18 +108,21 @@ export class FlowPanel {
         const uri = this.service.locate(msg.file);
         if (!uri) return;
         const at = new vscode.Position(Math.max(0, msg.line - 1), 0);
+        // In a narrow group the file would push the map aside, so then it opens as a tab over the map.
+        const viewColumn = this.tookAll ? this.panel.viewColumn : vscode.ViewColumn.One;
         void vscode.window
-          .showTextDocument(uri, { viewColumn: vscode.ViewColumn.One, preview: true, selection: new vscode.Range(at, at) })
+          .showTextDocument(uri, { viewColumn, preview: true, selection: new vscode.Range(at, at) })
           .then(undefined, () => void vscode.window.showWarningMessage(`Agent Map: could not open ${msg.file}.`));
         break;
       }
       case 'linkFolder':
         void linkFolder(this.service);
         break;
-      case 'installHooks':
-        void vscode.commands.executeCommand('agentMap.installHooks');
+      case 'recordingSetting':
+        void vscode.commands.executeCommand('workbench.action.openSettings', 'agentMap.recordClaude');
         break;
       case 'refresh':
+        this.service.lookAtAll();
         this.markStale();
         break;
       case 'connectAi':
@@ -138,29 +150,38 @@ export class FlowPanel {
     this.scanning = true;
     try {
       while (this.stale && this.ready) {
+        // A new webview first gets the graph of last time. Then the scan is in no hurry.
+        if (!this.shown) {
+          const last = await this.service.lastGraph();
+          if (last) {
+            this.sendGraph(last);
+            await this.service.settled();
+          }
+          if (!this.ready) break; // hidden or closed meanwhile; still stale, so the next webview scans
+        }
         this.stale = false;
-        const scan = this.service.scan();
-        // A new webview first gets the graph of last time, unless the scan is even faster.
-        if (this.blank) void this.showLast();
-        const graph = await scan;
-        this.blank = false;
-        this.post({ type: 'graph', graph, aiLinks: this.service.aiLinks().length });
-        void this.sendActivity();
+        const graph = await this.service.scan();
+        // The same object: nothing changed since the webview got it.
+        if (graph !== this.shown || this.failed) this.sendGraph(graph);
+        else this.sendActivity();
         this.sendImpact();
       }
     } catch (err) {
+      // An agent goes on editing, and each edit scans again: one message is enough.
+      if (!this.disposed && !this.failed) void vscode.window.showErrorMessage(`Agent Map: could not read the code. ${(err as Error).message}`);
+      this.failed = true;
       this.post({ type: 'failed' });
-      if (!this.disposed) void vscode.window.showErrorMessage(`Agent Map: could not read the code. ${(err as Error).message}`);
     } finally {
       this.scanning = false;
     }
   }
 
-  private async showLast(): Promise<void> {
-    const graph = await this.service.lastGraph();
-    if (!graph || !this.blank) return; // the scan was first: never put an old graph over a new one
+  private sendGraph(graph: FlowGraph): void {
     this.post({ type: 'graph', graph, aiLinks: this.service.aiLinks().length });
-    void this.sendActivity();
+    this.shown = graph;
+    this.failed = false;
+    this.activity = ''; // the new drawing has no colors yet
+    this.sendActivity();
   }
 
   private sendImpact(): void {
@@ -168,10 +189,9 @@ export class FlowPanel {
     this.impactFile = undefined;
   }
 
-  private async sendActivity(): Promise<void> {
-    // Asked every time: the user may also edit the settings file by hand. Before reading the activity,
-    // so that of two overlapping calls neither sends old steps.
-    const recording = !!(await hooksIn(this.service.agent.folder.uri));
+  private sendActivity(): void {
+    if (!this.ready) return; // a new webview gets it with the graph
+    const recording = this.service.agent.recording();
     const a = this.service.agent.activity();
     const files: Record<string, FileState> = {};
     for (const [rel, f] of Object.entries(a.files)) {
@@ -182,7 +202,11 @@ export class FlowPanel {
       const path = this.service.keyOf(s.path);
       return path ? [{ ...s, path }] : [];
     });
-    this.post({ type: 'activity', label: a.label, running: a.running, files, latest: (a.latest && this.service.keyOf(a.latest)) ?? null, trail, recording });
+    const msg: FlowToWebview = { type: 'activity', label: a.label, running: a.running, files, latest: (a.latest && this.service.keyOf(a.latest)) ?? null, trail, recording };
+    const text = JSON.stringify(msg);
+    if (text === this.activity) return;
+    this.activity = text;
+    this.post(msg);
   }
 
   private post(msg: FlowToWebview): void {
@@ -191,6 +215,7 @@ export class FlowPanel {
 
   private dispose(): void {
     this.disposed = true;
+    this.ready = false; // ends a running update()
     FlowPanel.current = undefined;
     if (this.timer) clearTimeout(this.timer);
     this.disposables.forEach((d) => d.dispose());

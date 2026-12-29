@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { FlowGraph, FlowNode, Lane } from '../src/shared/flow';
 import { curves, layout, mainLines, type Curve, type Rect, type Scene } from '../webview/flow/layout';
 import { route, toPath, type Pt, type Row, type Spot } from '../webview/flow/route';
+import { assignTracks } from '../webview/flow/routeTracks';
 
 /** Small repeatable random numbers. */
 const dice = (seed: number) => () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
@@ -135,6 +136,45 @@ describe('flow lines', () => {
   it('round their corners, and stay straight where they can', () => {
     expect(toPath([{ x: 0, y: 0 }, { x: 0, y: 50 }], 8)).toBe('M0 0L0 50');
     expect(toPath([{ x: 0, y: 0 }, { x: 0, y: 50 }, { x: 40, y: 50 }], 8)).toBe('M0 0L0 42Q0 50 8 50L40 50');
+  });
+});
+
+describe('big maps', () => {
+  // 3 links per card, more lines than the layout counts, so its channels are crowded.
+  const BIG = app(5, { db: 60, be: 700, fe: 700 }, { db: 9, be: 40, fe: 40 }, 5000);
+
+  it('keep their lines off the cards as well', () => {
+    const scene = layout(BIG, { fold: false, keepEmpty: true });
+    expect(scene.links.length).toBeGreaterThan(4000);
+    expect(hidden(scene, curves(scene).filter((_, i) => i % 200 === 0), false)).toEqual([]);
+  });
+
+  it('do not hang: no step compares everything with everything', () => {
+    const start = performance.now();
+    const scene = layout(BIG, { fold: false, keepEmpty: true });
+    for (const c of curves(scene)) expect(c.d.length).toBeGreaterThan(0);
+    // Takes about 0.1 s; the limit only has to catch a quadratic loop, also on a slow test machine.
+    expect(performance.now() - start).toBeLessThan(3000);
+  });
+
+  it('draw the same lines from a copy of the scene, which has no routes kept from the layout', () => {
+    const scene = layout(MIDDLE, { fold: false, keepEmpty: true });
+    expect(curves({ ...scene }).map((c) => c.d)).toEqual(curves(scene).map((c) => c.d));
+    expect(mainLines({ ...scene })!.map((c) => c.d)).toEqual(mainLines(scene)!.map((c) => c.d));
+  });
+
+  it('put a line on the track below the lowest one it touches', () => {
+    const rnd = dice(9);
+    const buses = [...Array(400)].map(() => {
+      const lo = Math.floor(rnd() * 300) * 7;
+      const hi = lo + 1 + Math.floor(rnd() ** 3 * 150) * 7;
+      return { lo, hi, up: [lo], down: [hi] };
+    });
+    const { order, at, tracks } = assignTracks(buses, 7);
+    const plain: number[] = [];
+    order.forEach((b, i) => plain.push(order.slice(0, i).reduce((t, o, j) => (o.lo < b.hi + 7 && b.lo < o.hi + 7 ? Math.max(t, plain[j] + 1) : t), 0)));
+    expect(at).toEqual(plain);
+    expect(tracks).toBe(Math.max(...plain) + 1);
   });
 });
 

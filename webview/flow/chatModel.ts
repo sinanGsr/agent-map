@@ -2,11 +2,11 @@
 import type { ChatCommand, ChatInfo, ChatMode, ChatModel, ChatQuestion, ChatStatus } from '../../src/shared/chat';
 
 export const MODES: { mode: ChatMode; name: string; hint: string }[] = [
+  { mode: 'auto', name: 'Auto mode', hint: 'Claude works without asking each time; risky steps are checked' },
   { mode: 'settings', name: 'My permissions', hint: 'Your Claude Code settings decide what needs your OK' },
   { mode: 'ask', name: 'Ask before edits', hint: 'You approve each change first' },
   { mode: 'acceptEdits', name: 'Edit automatically', hint: 'Files are changed without asking' },
   { mode: 'plan', name: 'Plan mode', hint: 'Claude makes a plan and changes nothing' },
-  { mode: 'auto', name: 'Auto mode', hint: 'Claude decides when it needs to ask you' },
 ];
 
 // ---------- model ----------
@@ -22,7 +22,14 @@ export function modelInUse(info: ChatInfo | null, s: ChatStatus): ChatModel | un
   return same.find((m) => m.value !== 'default') ?? same[0];
 }
 
-export const modelLabel = (info: ChatInfo | null, s: ChatStatus) => modelInUse(info, s)?.name ?? (s.model || s.applied?.model || 'Choose model');
+/** "Opus" alone does not say which one. Claude Code's description begins with it: "Opus 5.6 · For complex work". */
+export function modelName(m: ChatModel): { name: string; hint: string } {
+  const [first, ...rest] = m.hint.split(' · ');
+  return rest.length && /^[\w ]+ \d[\w. ]*$/.test(first) ? { name: first, hint: rest.join(' · ') } : { name: m.name, hint: m.hint };
+}
+
+const inUseName = (m: ChatModel | undefined) => m && modelName(m).name;
+export const modelLabel = (info: ChatInfo | null, s: ChatStatus) => inUseName(modelInUse(info, s)) ?? (s.model || s.applied?.model || 'Choose model');
 
 /** Empty when the model has no effort levels, or nothing is known yet. */
 export function effortLabel(info: ChatInfo | null, s: ChatStatus): string {
@@ -66,22 +73,21 @@ export function ago(ms: number): string {
   return days === 1 ? 'yesterday' : `${days} days ago`;
 }
 
-/** Never higher than this part of the window: the map must stay visible. */
-const MAX_PART = 0.7;
-const DEFAULT_PART = 0.34;
-/** Less room than this above the composer shows nothing useful: then it collapses. */
-const MIN_LOG = 48;
+// ---------- width ----------
 
-export const maxHeight = (windowHeight: number) => Math.round(windowHeight * MAX_PART);
+/** Part of the window. The map is what this is about, so it keeps the most. */
+const DEFAULT_PART = 0.28;
+const MAX_PART = 0.5;
+/** Narrower than this, the buttons of the text box no longer fit. */
+const MIN_WIDTH = 280;
 
-/** The height to show. `composer` always fits, whatever was saved in a bigger or smaller window. */
-export function chatHeight(saved: number | undefined, windowHeight: number, composer: number): number {
-  const wanted = saved ?? Math.max(windowHeight * DEFAULT_PART, composer + 210);
-  return Math.round(Math.max(composer + MIN_LOG, Math.min(wanted, maxHeight(windowHeight))));
+/** `part`: what the user dragged it to. A part, not pixels, so that it fits any window. */
+export function chatWidth(part: number | undefined, windowWidth: number): number {
+  return Math.round(Math.max(MIN_WIDTH, Math.min((part ?? DEFAULT_PART) * windowWidth, windowWidth * MAX_PART)));
 }
 
-/** Dragged down until only the composer is left. */
-export const collapses = (height: number, composer: number) => height < composer + MIN_LOG;
+/** Dragged to the edge: the user wants it gone. */
+export const folds = (width: number) => width < MIN_WIDTH / 2;
 
 export function elapsed(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));

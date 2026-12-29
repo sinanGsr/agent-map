@@ -23,12 +23,14 @@ class ChangeSetsProvider implements vscode.TreeDataProvider<Node> {
 
   constructor(private readonly service: AgentService) {}
 
-  /** Many hook events arrive in bursts; redraw the tree at most every 150 ms. */
+  /** Many hook events arrive in bursts; redraw the tree at most every 150 ms, a long one less often. */
   refreshSoon(): void {
+    // The shown set is open, and VS Code asks for all its steps again.
+    const steps = this.service.selected()?.steps.length ?? 0;
     this.timer ??= setTimeout(() => {
       this.timer = undefined;
       this.changed.fire();
-    }, DEBOUNCE_MS);
+    }, DEBOUNCE_MS + steps / 2);
   }
 
   getChildren(node?: Node): Node[] {

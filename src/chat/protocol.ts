@@ -136,7 +136,12 @@ export class Protocol {
     } catch {
       return [];
     }
-    if (isObject(m)) this.message(m);
+    return isObject(m) ? this.parsed(m) : this.flush();
+  }
+
+  /** For lines that were parsed already, as in a saved conversation. */
+  parsed(m: Json): ProtocolEvent[] {
+    this.message(m);
     return this.flush();
   }
 
@@ -147,7 +152,8 @@ export class Protocol {
         const session = str(m.session_id);
         if (m.subtype === 'init' && session) this.push({ type: 'session', id: session });
         const mode = str(m.permissionMode);
-        if (m.subtype === 'status' && mode) this.push({ type: 'mode', mode });
+        // At the start as well: an organization can switch a mode off, and then Claude Code uses another one.
+        if ((m.subtype === 'status' || m.subtype === 'init') && mode) this.push({ type: 'mode', mode });
         break;
       }
       case 'command_lifecycle':

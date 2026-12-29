@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+- The chat is now a panel at the right of the map. Drag its edge to resize it, or hide it to give the map all the room
+- The map opens over the whole editor area instead of in a narrow column next to your other tabs
+- The chat uses the newest Claude Code on your computer: the one in your terminal or the one inside Claude's own editor extension. Before, an old one in the terminal could hide new models such as Opus 5.6
+- Drag a picture from Finder or Explorer onto the chat or the map: no Shift needed any more
+- Recording is on by itself: the map shows what Claude Code does in the project, also from a terminal or Claude's own extension. It reads Claude Code's session files, so there are no hooks to install and no settings to change. To turn it off, uncheck **Agent Map: Record Claude**
+- The chat starts in auto mode, so Claude no longer asks before every command. You are told once before it starts, and can choose another mode, which is now remembered
+- Big projects no longer freeze: **Show everything** draws only what is on the screen, and zooming and moving stay smooth, also on slow laptops
+- Flutter projects that export everything through one file no longer hang while reading, and no longer get an arrow from every screen to every route
+- After an edit only the changed files are read again, and the map uses much less memory
+- Long answers, long chats and large changes no longer slow down the map. **Allow** can be clicked once the whole change is shown
+- The model button and menu show the version, for example "Opus 5.6"
+
 ## 0.0.7
 - Fewer wrong arrows: screens no longer link to a table just because a name is the same, saves through an ORM are drawn as writes, and a regex in the code no longer shifts arrows to another route
 - Prisma tables renamed with `@@map` are drawn once, not twice

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { inline, parse } from '../webview/flow/markdown';
+import { codeChunks, inline, parse } from '../webview/flow/markdown';
 
 describe('inline', () => {
   it('reads bold, italic, code and strike', () => {
@@ -66,5 +66,17 @@ describe('blocks', () => {
   it('never throws on any beginning of a text', () => {
     const s = '# T\n1. **a** `b`\n   - c [l](u)\n\n> q\n\n| a | b |\n|--|--|\n| 1 | 2 |\n\n```js\nx\n```\nend *i*';
     for (let i = 0; i <= s.length; i++) parse(s.slice(0, i), true);
+  });
+});
+
+describe('codeChunks', () => {
+  const lines = (n: number) => Array.from({ length: n }, (_, i) => `line ${i}`).join('\n');
+  it('cuts after every 100 lines and loses nothing', () => {
+    expect(codeChunks(lines(250)).map((c) => c.split('\n').length)).toEqual([101, 101, 50]); // 100 lines and what follows the last break
+    for (const text of ['', '\n', lines(100), `${lines(100)}\n`, `${lines(200)}\n\n`]) expect(codeChunks(text).join('')).toBe(text);
+  });
+  it('leaves finished pieces as they are while the text grows', () => {
+    const text = lines(300);
+    expect(codeChunks(text).slice(0, 2)).toEqual(codeChunks(text.slice(0, 2000)).slice(0, 2));
   });
 });

@@ -13,6 +13,8 @@ export class EditorLink implements vscode.Disposable {
   private readonly disposables: vscode.Disposable[];
   private current: Extract<ChatToWebview, { type: 'chatEditor' }> = { type: 'chatEditor', name: '', text: '' };
 
+  private query: string | undefined;
+
   constructor(
     private readonly flow: FlowService,
     private readonly post: (msg: ChatToWebview) => void,
@@ -52,8 +54,14 @@ export class EditorLink implements vscode.Disposable {
   }
 
   async search(query: string): Promise<void> {
+    this.query = query;
     const { files } = this.flow.agent;
     await files.ready();
+    // The first list of files can take seconds, and the user types on meanwhile: only answer the last question.
+    // The timeout lets key presses that have already arrived go first.
+    await new Promise((done) => setTimeout(done));
+    if (query !== this.query) return;
+    this.query = undefined; // the same question twice needs one answer
     const found = searchFiles(files.all().map(([p]) => p), query);
     this.post({ type: 'chatFiles', query, files: found.map((p) => ({ path: p, text: mention(p) })) });
   }

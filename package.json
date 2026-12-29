@@ -49,6 +49,11 @@
           "type": "boolean",
           "default": true,
           "description": "Open the map when you open a project."
+        },
+        "agentMap.recordClaude": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show on the map what Claude Code does in this project, also from a terminal or Claude's own extension. Read from the session files Claude Code keeps on this computer; nothing is changed or sent."
         }
       }
     },
@@ -76,12 +81,12 @@
       },
       {
         "command": "agentMap.installHooks",
-        "title": "Turn On Recording of Claude (Install Hooks)",
+        "title": "Record Claude with Hooks (Optional)",
         "category": "Agent Map"
       },
       {
         "command": "agentMap.removeHooks",
-        "title": "Turn Off Recording of Claude (Remove Hooks)",
+        "title": "Remove Recording Hooks",
         "category": "Agent Map"
       },
       {
@@ -131,7 +136,7 @@
     "viewsWelcome": [
       {
         "view": "agentMap.changeSets",
-        "contents": "See how your screens, routes and tables connect. Works right away.\n[Open Map](command:agentMap.open)\nTo also see what Claude Code reads and changes, turn on recording. You review the exact settings change first, and the log stays on this computer.\n[Turn On Recording](command:agentMap.installHooks)\nAlready on? Start a new Claude Code session in this folder and send a prompt."
+        "contents": "See how your screens, routes and tables connect. Works right away.\n[Open Map](command:agentMap.open)\nWhat Claude Code reads and changes in this folder shows up here by itself. Send it a prompt."
       }
     ],
     "walkthroughs": [
@@ -154,12 +159,12 @@
           {
             "id": "record",
             "title": "See what Claude does",
-            "description": "Cards light up as Claude Code reads and edits them. You review the settings change first.\n[Turn On Recording](command:agentMap.installHooks)",
+            "description": "Cards light up as Claude Code reads and edits them. Nothing to turn on.\n[Open Map](command:agentMap.open)",
             "media": {
               "markdown": "resources/walkthrough/record.md"
             },
             "completionEvents": [
-              "onCommand:agentMap.installHooks"
+              "onCommand:agentMap.open"
             ]
           },
           {

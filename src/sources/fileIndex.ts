@@ -10,6 +10,8 @@ export class FileIndex implements vscode.Disposable {
   private added = new Map<string, number>();
   private removed = new Set<string>();
   private scanning: Promise<void> | undefined;
+  /** Every folder there is or was. */
+  private readonly folders = new Set<string>();
   truncated = false;
 
   private readonly changed = new vscode.EventEmitter<void>();
@@ -64,10 +66,16 @@ export class FileIndex implements vscode.Disposable {
 
   onDelete(rel: string): void {
     if (!this.scanning) return;
-    const prefix = rel + '/';
     let any = false;
+    if (this.files.has(rel)) {
+      this.remove(rel);
+      any = true;
+    }
+    // Only a folder needs the search. With another branch, thousands of single files go.
+    if (!this.folders.has(rel)) return void (any && this.changed.fire());
+    const prefix = rel + '/';
     for (const path of this.files.keys()) {
-      if (path === rel || path.startsWith(prefix)) {
+      if (path.startsWith(prefix)) {
         this.remove(path);
         any = true;
       }
@@ -78,7 +86,16 @@ export class FileIndex implements vscode.Disposable {
   private add(path: string, bytes: number): void {
     if (this.files.has(path)) return;
     this.files.set(path, bytes);
+    this.noteFolders(path);
     if (!this.removed.delete(path)) this.added.set(path, bytes);
+  }
+
+  private noteFolders(path: string): void {
+    for (let i = path.lastIndexOf('/'); i > 0; i = path.lastIndexOf('/', i - 1)) {
+      const dir = path.slice(0, i);
+      if (this.folders.has(dir)) return;
+      this.folders.add(dir);
+    }
   }
 
   private remove(path: string): void {
@@ -89,6 +106,7 @@ export class FileIndex implements vscode.Disposable {
   private async scan(): Promise<void> {
     const { entries, truncated } = await scanFiles(this.folder);
     this.files = new Map(entries.map((e) => [e.path, e.bytes]));
+    for (const path of this.files.keys()) this.noteFolders(path);
     this.truncated = truncated;
     this.added.clear();
     this.removed.clear();

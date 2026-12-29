@@ -120,7 +120,7 @@ export function extract(src: string, lang: Lang): FileFacts {
     return f;
   }
   if (lang === 'prisma') {
-    for (const m of matches(/^\s*model\s+(\w+)\s*\{([^}]*)\}/gm, c.code)) {
+    for (const m of matches(/^[^\S\n]*model\s+(\w+)\s*\{([^}]*)\}/gm, c.code)) {
       const mapped = /@@map\(\s*(?:name:\s*)?"([^"]+)"/.exec(m[2])?.[1];
       f.tables.push({ name: mapped ?? m[1], model: m[1], engine: 'Database', line: line(m.index + m[0].search(/\S/)) });
     }
@@ -154,6 +154,9 @@ export function extract(src: string, lang: Lang): FileFacts {
 
 // ---------- structure ----------
 
+// Line starts are written ^[^\S\n]* and not ^\s*: a long comment is a page of blank lines by now, and \s* would read
+// all of them again from every line.
+
 function imports(c: Cleaned, f: FileFacts): void {
   const add = (s: string) => f.imports.push(s);
   if (f.lang === 'js') {
@@ -173,18 +176,18 @@ function imports(c: Cleaned, f: FileFacts): void {
       f.bindings[m[1]] = m[2];
     }
   } else if (f.lang === 'dart') {
-    for (const m of matches(/^\s*(import|export|part)\s+['"]([^'"\n]+)['"]/gm, c.code)) {
+    for (const m of matches(/^[^\S\n]*(import|export|part)\s+['"]([^'"\n]+)['"]/gm, c.code)) {
       add(m[2]);
       if (m[1] === 'export') f.reexports.push(m[2]);
     }
   } else if (f.lang === 'go') {
-    for (const m of matches(/^\s*(?:import\s+)?(?:[\w.]+\s+)?"([\w.\-/]+)"\s*$/gm, c.code)) add(m[1]);
+    for (const m of matches(/^[^\S\n]*(?:import\s+)?(?:[\w.]+\s+)?"([\w.\-/]+)"\s*$/gm, c.code)) add(m[1]);
   } else if (f.lang === 'py') {
-    for (const m of matches(/^\s*from\s+([\w.]+)\s+import\s+(\([^)]*\)|[^\n]+)/gm, c.code)) {
+    for (const m of matches(/^[^\S\n]*from\s+([\w.]+)\s+import\s+(\([^)]*\)|[^\n]+)/gm, c.code)) {
       add(m[1]);
       for (const name of m[2].match(/\w+/g) ?? []) add(m[1].endsWith('.') ? m[1] + name : `${m[1]}.${name}`);
     }
-    for (const m of matches(/^\s*import\s+([\w.]+)/gm, c.code)) add(m[1]);
+    for (const m of matches(/^[^\S\n]*import\s+([\w.]+)/gm, c.code)) add(m[1]);
   }
 }
 
@@ -583,8 +586,10 @@ function stores(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
   model(/@Entity\(\s*(?:name\s*=\s*)?\{?\s*(?:name:\s*)?['"](\w+)['"][^)]*\)[\s\S]{0,200}?\bclass\s+(\w+)/g, 'Database', 1, 2);
   model(/\b(?:const|let)\s+(\w+)\s*=\s*(?:pg|mysql|sqlite)Table\(\s*['"](\w+)['"]/g, 'Database', 2, 1);
   model(/^class\s+(\w+)\([^)]*\bmodels\.Model\b/gm, 'Database');
-  for (const m of matches(/__tablename__\s*=\s*['"](\w+)['"]/g, code)) {
-    const cls = [...matches(/^class\s+(\w+)/gm, code.slice(0, m.index))].pop()?.[1];
+  const named = [...matches(/__tablename__\s*=\s*['"](\w+)['"]/g, code)];
+  const owners = named.length ? [...matches(/^class\s+(\w+)/gm, code)] : [];
+  for (const m of named) {
+    const cls = owners.filter((o) => o.index + o[0].length <= m.index).pop()?.[1];
     f.tables.push({ name: m[1], model: cls, engine: 'Database', line: line(m.index) });
   }
   if (f.lang === 'php') model(/\bclass\s+(\w+)\s+extends\s+Model\b/g, 'Database');
@@ -756,7 +761,8 @@ function navigation(c: Cleaned, f: FileFacts, line: (p: number) => number): void
       const value = /\b(?:page|builder|pageBuilder):([\s\S]*)/.exec(body);
       if (key && value) def(refOf(key, 1), value[1], true);
     });
-    for (const m of matches(new RegExp(`${ARG}\\s*:\\s*\\(\\s*(?:BuildContext\\s+)?\\w+\\s*\\)\\s*=>\\s*(?:const\\s+)?([A-Z]\\w+)`, 'g'), code)) def(refOf(m, 1), m[5], true);
+    // The first pattern starts at every word, the check only at colons.
+    if (/:\s*\(\s*(?:BuildContext\s+)?\w+\s*\)\s*=>/.test(code)) for (const m of matches(new RegExp(`${ARG}\\s*:\\s*\\(\\s*(?:BuildContext\\s+)?\\w+\\s*\\)\\s*=>\\s*(?:const\\s+)?([A-Z]\\w+)`, 'g'), code)) def(refOf(m, 1), m[5], true);
     for (const m of matches(new RegExp(`\\b(?:Get\\.(?:toNamed|offNamed|offAllNamed|offAndToNamed)|pushNamed|pushReplacementNamed|pushNamedAndRemoveUntil|popAndPushNamed|(?:context|router|GoRouter\\.of\\(context\\))\\.(?:go|push|replace|goNamed|pushNamed))\\(\\s*(?:context\\s*,\\s*)?${ARG}`, 'g'), code)) nav(m.index, refOf(m, 1));
     for (const m of matches(/\b(?:Get\.(?:to|off|offAll)|(?:MaterialPageRoute|CupertinoPageRoute|PageRouteBuilder)(?:<[^>]*>)?)\(([\s\S]{0,220}?)=>\s*(?:const\s+)?([A-Z]\w+)/g, code)) nav(m.index, { constant: m[2] });
   } else if (f.lang === 'swift') {

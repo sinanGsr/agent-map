@@ -1,10 +1,10 @@
-// The chat under the map and the "AI agent" cursor: types shared by the extension and the webview.
+// The chat next to the map and the "AI agent" cursor: types shared by the extension and the webview.
 // Agent Map edits nothing itself. The user's own Claude Code does the work; these messages only carry
 // what the user typed to it, and what it reports back. Keep this file free of imports.
 
 /**
- * 'settings': no flag is passed, so the user's own Claude Code settings decide (the default).
- * The others are Claude Code's own modes, chosen for this conversation.
+ * 'settings': no flag is passed, so the user's own Claude Code settings decide.
+ * The others are Claude Code's own modes, chosen for the chat. The default is 'auto'.
  */
 export type ChatMode = 'settings' | 'ask' | 'acceptEdits' | 'plan' | 'auto';
 

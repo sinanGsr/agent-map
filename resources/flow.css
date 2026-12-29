@@ -11,13 +11,13 @@ body.vscode-light, body.vscode-high-contrast-light { --db: #0d8577; --be: #5b54d
 [hidden] { display: none !important; }
 html, body, #app { margin: 0; padding: 0; height: 100%; }
 body { background: var(--bg); color: var(--fg); font: 12px var(--vscode-font-family); overflow: hidden; }
-#app { display: grid; grid-template: auto minmax(0, 1fr) auto auto / 1fr auto; }
+#app { display: grid; grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr) auto auto; /* map, details, chat: placed by number, because any of them may be hidden */ }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }
 :focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px; }
 small { color: var(--dim); font-size: 11px; }
 
 /* bar */
-#bar { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--line); z-index: 3; }
+#bar { grid-area: 1 / 1 / auto / 3; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--line); z-index: 3; }
 #bar > button { border: 1px solid var(--line); border-radius: 5px; padding: 3px 9px; white-space: nowrap; }
 #bar > button:hover { background: var(--vscode-toolbar-hoverBackground); }
 #bar > button.on { background: color-mix(in srgb, var(--fe) 22%, transparent); border-color: var(--fe); }
@@ -40,7 +40,7 @@ small { color: var(--dim); font-size: 11px; }
 .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--c); }
 
 /* map */
-#view { position: relative; overflow: hidden; cursor: grab; touch-action: none; }
+#view { grid-area: 2 / 1; position: relative; overflow: hidden; cursor: grab; touch-action: none; }
 #view.dragging { cursor: grabbing; }
 #world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
 #world > * { position: absolute; }
@@ -197,7 +197,7 @@ body.vscode-light .card[data-badge]::after { color: #fff; }
 @media (prefers-reduced-motion: reduce) { .dimmed .line.lit, .card.now { animation: none; } }
 
 /* details */
-#details { width: 292px; overflow: auto; padding: 14px; border-left: 1px solid var(--line); background: var(--vscode-sideBar-background, var(--bg)); }
+#details { grid-area: 2 / 2; width: 292px; overflow: auto; padding: 14px; border-left: 1px solid var(--line); background: var(--vscode-sideBar-background, var(--bg)); }
 #details .top { display: flex; justify-content: space-between; align-items: center; }
 #details h3 { margin: 10px 0 4px; font-size: 15px; overflow-wrap: anywhere; }
 #details h3 .m { margin-right: 7px; vertical-align: 2px; }
@@ -233,7 +233,7 @@ body.vscode-light .card[data-badge]::after { color: #fff; }
 #nothing button.text { background: none; color: var(--vscode-textLink-foreground); }
 
 /* status */
-#status { grid-column: 1 / -1; display: flex; align-items: center; gap: 14px; padding: 5px 12px; border-top: 1px solid var(--line); color: var(--dim); white-space: nowrap; overflow: hidden; }
+#status { grid-area: 3 / 1 / auto / 3; display: flex; align-items: center; gap: 14px; padding: 5px 12px; border-top: 1px solid var(--line); color: var(--dim); white-space: nowrap; overflow: hidden; }
 #status .grow { flex: 1; }
 .warn { color: var(--vscode-editorWarning-foreground, var(--edited)); }
 .ailinks button { color: var(--vscode-textLink-foreground); }
@@ -244,3 +244,12 @@ body.vscode-light .card[data-badge]::after { color: #fff; }
 .key i { width: 8px; height: 8px; border-radius: 50%; margin-left: 7px; }
 .key .read { background: var(--read); } .key .edited { background: var(--edited); } .key .created { background: var(--created); }
 @media (max-width: 760px) { #player input { width: 70px; } .key, #bar > button:nth-last-child(2) { display: none; } #details { width: 220px; } }
+
+/* a big map: lines, and from far away everything, are a painted picture (webview/flow/picture.ts) */
+.picture { position: absolute; pointer-events: none; }
+/* the picture has them already; here they only take the click */
+.far .box { opacity: 0; }
+/* what happened to a card must be seen from any distance, as in the picture */
+.far .card[data-state]:not(.fe), .far .card[data-impact]:not(.fe), .far .card[data-state] .device, .far .card[data-impact] .device { box-shadow: 0 0 0 4px var(--s); }
+/* a lit path is what one looks for from far away */
+.far .line.lit { stroke-width: 4px; }

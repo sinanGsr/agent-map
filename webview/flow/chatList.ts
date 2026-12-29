@@ -36,6 +36,10 @@ interface Row {
   md?: Markdown;
 }
 
+/** After drawing streamed text, leave the thread alone for so many times as long. */
+const REST = 3;
+const REST_MAX = 1000;
+
 /** This close to the end still counts as "at the bottom". */
 const NEAR = 24;
 
@@ -61,7 +65,10 @@ export function createList(host: ListHost): ChatList {
     if (follow) log.scrollTop = log.scrollHeight;
     else jump.hidden = atEnd();
   };
-  new ResizeObserver(stay).observe(log);
+  // The list as well: rows out of sight only have an estimated height until they are first shown (chat.css).
+  const sizes = new ResizeObserver(stay);
+  sizes.observe(log);
+  sizes.observe(list);
   function toBottom(): void {
     follow = true;
     jump.hidden = true;
@@ -71,12 +78,28 @@ export function createList(host: ListHost): ChatList {
   // Streamed text arrives in many small pieces: draw at most once per frame, the newest state.
   const pending = new Map<string, ChatItem>();
   let frame = 0;
-  function flush(): void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  /** Until then streamed text waits. */
+  let restUntil = 0;
+  const nextFrame = () => (frame ||= requestAnimationFrame(flush));
+  function cancel(): void {
     cancelAnimationFrame(frame);
+    clearTimeout(timer);
     frame = 0;
+    timer = undefined;
+  }
+  function flush(): void {
+    cancel();
     const items = [...pending.values()];
     pending.clear();
+    const start = performance.now();
     draw(items);
+    // The map shares this thread. When a slow computer needs long for one update, text comes in larger
+    // pieces instead of taking all the time. After a timeout, so that the browser's own work counts too.
+    if (items.some(isStreaming)) setTimeout(() => {
+      const now = performance.now();
+      restUntil = now + Math.min(REST_MAX, REST * (now - start));
+    });
   }
 
   function draw(items: ChatItem[]): void {
@@ -134,7 +157,7 @@ export function createList(host: ListHost): ChatList {
       case 'assistant': {
         const md = createMarkdown();
         md.update(item.text, !!item.streaming);
-        return { item, key, md, el: h('div', { class: 'c-item' }, h('i', { class: 'c-dot' }), md.el) };
+        return { item, key, md, el: h('div', { class: 'c-item c-far', style: `--tall: ${tallness(item.text)}px` }, h('i', { class: 'c-dot' }), md.el) };
       }
       case 'tool':
         return { item, key, el: toolRow(item, host.open) };
@@ -155,8 +178,7 @@ export function createList(host: ListHost): ChatList {
   return {
     el,
     reset(items) {
-      cancelAnimationFrame(frame);
-      frame = 0;
+      cancel();
       pending.clear();
       const ids = new Set(items.map((i) => i.id));
       const fresh = !items.some((i) => rows.has(i.id));
@@ -177,7 +199,9 @@ export function createList(host: ListHost): ChatList {
     },
     upsert(item) {
       pending.set(item.id, item);
-      frame ||= requestAnimationFrame(flush);
+      const rest = isStreaming(item) ? restUntil - performance.now() : 0;
+      if (rest <= 0) nextFrame();
+      else timer ??= setTimeout(nextFrame, rest);
     },
     toBottom,
     empty: () => !rows.size,
@@ -186,12 +210,16 @@ export function createList(host: ListHost): ChatList {
   };
 }
 
+const isStreaming = (item: ChatItem) => item.kind === 'assistant' && !!item.streaming;
 const isWaiting = (item: ChatItem) => item.kind === 'permission' && item.status === 'waiting';
+
+/** Roughly how high a text will be. Only so that the scroll bar does not jump much. */
+const tallness = (text: string) => 20 * Math.ceil(text.length / 45);
 
 const STATUS_NAMES = { running: 'running', done: 'done', failed: 'failed' };
 function toolRow(t: Extract<ChatItem, { kind: 'tool' }>, open: (file: string) => void): HTMLElement {
   const file = t.file;
-  return h('div', { class: 'c-item' },
+  return h('div', { class: 'c-item c-far' },
     h('div', { class: 'c-row' },
       h('i', { class: `c-dot ${t.status}` }),
       h('b', {}, t.tool),

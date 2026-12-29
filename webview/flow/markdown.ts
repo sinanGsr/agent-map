@@ -328,10 +328,7 @@ export function createMarkdown(): Markdown {
         const key = JSON.stringify(block);
         const old = drawn[i];
         if (old?.key === key) return old;
-        if (old?.block.t === 'code' && block.t === 'code' && old.block.lang === block.lang) {
-          old.el.querySelector('code')!.textContent = block.text;
-          return { block, key, el: old.el };
-        }
+        if (old && grow(old.el, old.block, block)) return { block, key, el: old.el };
         const fresh = drawBlock(block);
         if (old) old.el.replaceWith(fresh);
         else el.append(fresh);
@@ -341,6 +338,41 @@ export function createMarkdown(): Markdown {
     },
   };
 }
+
+/**
+ * Turn the drawn `was` into `now` by touching only its new end. A long list, table or code block that
+ * is still being written would otherwise be drawn from scratch 20 times a second.
+ * False: the two are too different, draw it again.
+ */
+function grow(el: HTMLElement, was: Block, now: Block): boolean {
+  if (was.t === 'code' && now.t === 'code' && was.lang === now.lang) {
+    fillCode(el.querySelector('code')!, now.text);
+    return true;
+  }
+  if (was.t === 'list' && now.t === 'list' && was.ordered === now.ordered && was.start === now.start) {
+    renew(el, was.items, now.items, listItem);
+    return true;
+  }
+  if (was.t === 'table' && now.t === 'table' && same(was.head, now.head)) {
+    renew(el.querySelector('tbody')!, was.rows, now.rows, tableRow);
+    return true;
+  }
+  return false;
+}
+
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/** `parent` has one child per part of `was`: replace those that differ. */
+function renew<T>(parent: Element, was: T[], now: T[], draw: (part: T) => HTMLElement): void {
+  now.forEach((part, i) => {
+    if (i >= was.length) parent.append(draw(part));
+    else if (!same(was[i], part)) parent.children[i].replaceWith(draw(part));
+  });
+  while (parent.children.length > now.length) parent.lastElementChild!.remove();
+}
+
+const listItem = (item: Block[]) => h('li', {}, ...drawItem(item));
+const tableRow = (row: Inline[][]) => h('tr', {}, ...row.map((c) => h('td', {}, ...drawInline(c))));
 
 function drawBlock(b: Block): HTMLElement {
   switch (b.t) {
@@ -352,7 +384,7 @@ function drawBlock(b: Block): HTMLElement {
     case 'code':
       return codeBlock(b);
     case 'list': {
-      const items = b.items.map((item) => h('li', {}, ...drawItem(item)));
+      const items = b.items.map(listItem);
       return b.ordered ? h('ol', { start: b.start }, ...items) : h('ul', {}, ...items);
     }
     case 'quote':
@@ -360,7 +392,7 @@ function drawBlock(b: Block): HTMLElement {
     case 'table':
       return h('div', { class: 'c-table' }, h('table', {},
         h('thead', {}, h('tr', {}, ...b.head.map((c) => h('th', {}, ...drawInline(c))))),
-        h('tbody', {}, ...b.rows.map((r) => h('tr', {}, ...r.map((c) => h('td', {}, ...drawInline(c))))))));
+        h('tbody', {}, ...b.rows.map(tableRow))));
     case 'hr':
       return h('hr');
   }
@@ -384,8 +416,36 @@ function drawInline(nodes: Inline[]): (Node | string)[] {
   });
 }
 
+const CHUNK_LINES = 100;
+
+/** Pieces of 100 lines, each with the line break at its end. */
+export function codeChunks(text: string): string[] {
+  const out: string[] = [];
+  let from = 0;
+  let lines = 0;
+  for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) {
+    if (++lines % CHUNK_LINES) continue;
+    out.push(text.slice(from, i + 1));
+    from = i + 1;
+  }
+  if (from < text.length || !out.length) out.push(text.slice(from));
+  return out;
+}
+
+/** One element per piece: the browser lays out only the piece that changed, not thousands of lines again. */
+function fillCode(code: HTMLElement, text: string): void {
+  const chunks = codeChunks(text);
+  chunks.forEach((chunk, i) => {
+    const el = code.children[i];
+    if (!el) code.append(h('span', {}, chunk));
+    else if (el.textContent !== chunk) el.textContent = chunk;
+  });
+  while (code.children.length > chunks.length) code.lastElementChild!.remove();
+}
+
 function codeBlock(b: { lang: string; text: string }): HTMLElement {
-  const code = h('code', {}, b.text);
+  const code = h('code');
+  fillCode(code, b.text);
   const copy = h('button', { type: 'button', class: 'c-copy', 'aria-label': 'Copy code' }, 'Copy');
   copy.addEventListener('click', async () => {
     const ok = await navigator.clipboard.writeText(code.textContent ?? '').then(() => true, () => false);

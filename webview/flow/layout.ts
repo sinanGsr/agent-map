@@ -2,7 +2,7 @@
 // Three bands from top to bottom: database, backend, frontend. Each holds boxes, each box holds cards.
 // How the lines run between them is in route.ts; here only the room for them is made.
 import type { FlowEdge, FlowGraph, FlowNode, FlowOp, Lane } from '../../src/shared/flow';
-import { route, STUB, toPath, type Row, type Span, type Spot, type Wire } from './route';
+import { planRoute, STUB, toPath, type Plan, type Pt, type Row, type Span, type Spot, type Wire } from './route';
 
 export interface Rect {
   x: number;
@@ -136,24 +136,43 @@ export interface LayoutOptions {
 export function layout(graph: FlowGraph, opts: LayoutOptions): Scene {
   const view = opts.view ?? { w: 1200, h: 800 };
   const parts = prepare(graph, opts);
-  let best: Scene | undefined;
-  let top = 0;
+  let best: Draft | undefined;
   for (const spread of [1.6, 2.6, 4, 6, 9]) {
-    const scene = arrange(parts, opts, spread);
-    const zoom = Math.min(view.w / scene.w, view.h / scene.h);
-    if (!best || zoom > top * 1.02) {
-      best = scene;
-      top = zoom;
+    const next = draft(parts, opts, view, spread);
+    if (!best) {
+      best = next;
+      continue;
     }
+    // Routing the lines is the expensive part, and mostly the winner is clear without it.
+    if (!decided(best, next)) finish(best, parts, opts, view);
+    if (!decided(best, next)) finish(next, parts, opts, view);
+    if (next.least > best.most * CLEARLY) best = next;
   }
-  return best!;
+  finish(best!, parts, opts, view);
+  return best!.scene;
 }
+/** A wider map has to be this much better: small gains are not worth the longer ways. */
+const CLEARLY = 1.02;
+
+/** One width tried out: the boxes have their place, cards and lines may still be missing. */
+interface Draft {
+  scene: Scene;
+  lineup: Box[][];
+  /** The zoom at which all of it is visible lies between these two; they are equal once it is finished. */
+  least: number;
+  most: number;
+  finished: boolean;
+}
+
+const decided = (best: Draft, next: Draft) => next.least > best.most * CLEARLY || next.most <= best.least * CLEARLY;
 
 interface Parts {
   /** Between boxes. */
   gap: number;
   boxes: Box[];
   links: Link[];
+  /** The lines of the simplified overview, null when it is not needed. */
+  main: Link[] | null;
   /** Links between whole boxes, only the ones the overview draws when it is simplified. */
   pulls: { from: string; to: string; weight: number }[];
 }
@@ -177,67 +196,92 @@ function prepare(graph: FlowGraph, opts: LayoutOptions): Parts {
   }
   const links = foldLinks(graph.edges, (id) => (opts.fold ? boxOf.get(id) : boxOf.has(id) ? id : undefined));
   const between = boxLinks(links, boxOf);
-  const pulls = (links.length > FEW_LINES ? strongest(between) : between).map((l) => ({ from: l.from, to: l.to, weight: 1 + Math.log2(l.count) }));
-  return { boxes, links, pulls, gap: opts.fold ? FOLD_GAP : BOX_GAP };
+  const main = links.length > FEW_LINES ? strongest(between) : null;
+  const pulls = (main ?? between).map((l) => ({ from: l.from, to: l.to, weight: 1 + Math.log2(l.count) }));
+  return { boxes, links, main, pulls, gap: opts.fold ? FOLD_GAP : BOX_GAP };
 }
 
-function arrange({ boxes: all, links, pulls, gap }: Parts, opts: LayoutOptions, spread: number): Scene {
-  const boxes = all.map((b) => ({ ...b, members: [...b.members] }));
+function draft(parts: Parts, opts: LayoutOptions, view: { w: number; h: number }, spread: number): Draft {
+  const { pulls, gap } = parts;
+  const boxes = parts.boxes.map((b) => ({ ...b, members: [...b.members] }));
   const area = boxes.reduce((s, b) => s + (b.w + gap) * (b.h + gap), 0);
-  const width = Math.max(640, ...boxes.map((b) => b.w), Math.sqrt(area * spread));
+  const width = boxes.reduce((m, b) => Math.max(m, b.w), Math.max(640, Math.sqrt(area * spread)));
   const lineup = inRows(boxes, pulls, width, gap, opts.fold);
   sortRows(lineup, pulls, width, gap);
-
-  // Cards: towards what they are linked to. Column by column, so that the order also holds in the second line.
-  const cards = new Map<string, Card>();
-  const byId = new Map(boxes.map((b) => [b.id, b]));
-  const boxOf = new Map(boxes.flatMap((b) => [[b.id, b] as const, ...b.members.map((n) => [n.id, b] as const)]));
-  if (opts.fold) for (const b of boxes) cards.set(b.id, { id: b.id, lane: b.lane, members: b.members, title: b.title, x: b.x, y: 0, w: b.w, h: b.h });
-  else {
-    const sum = new Map<string, [number, number]>();
-    const add = (id: string, x: number) => {
-      const s = sum.get(id) ?? [0, 0];
-      sum.set(id, [s[0] + x, s[1] + 1]);
-    };
-    for (const l of links) {
-      const [a, b] = [boxOf.get(l.from)!, boxOf.get(l.to)!];
-      if (l.kind === 'nav' || a === b) continue;
-      add(l.from, b.x + b.w / 2);
-      add(l.to, a.x + a.w / 2);
-    }
-    for (const b of boxes) {
-      const want = (n: FlowNode) => (sum.has(n.id) ? sum.get(n.id)![0] / sum.get(n.id)![1] : 1e9);
-      const sorted = b.members.map((n) => [want(n), n] as const).sort((m, n) => m[0] - n[0]).map((m) => m[1]);
-      const cols = columns(b.lane, sorted.length, cell(sorted));
-      let next = 0;
-      for (let c = 0; c < cols; c++) for (let i = c; i < sorted.length; i += cols) b.members[i] = sorted[next++];
-      for (const node of b.members) cards.set(node.id, { id: node.id, lane: b.lane, node, title: node.label, x: 0, y: 0, ...cardSize(node) });
-    }
-  }
-
-  const scene: Scene = { x: 0, y: 0, w: width + 2 * BAND_PAD, h: 0, bands: [], boxes, cards: [...cards.values()], links, rows: [], fold: opts.fold };
-  // The lines need no y to find their way, so: ask how many run in each channel, then make room for them.
+  const scene: Scene = { x: 0, y: 0, w: width + 2 * BAND_PAD, h: 0, bands: [], boxes, cards: [], links: parts.links, rows: [], fold: opts.fold };
+  // Every channel as high as it can get, then as low as it can get.
+  stack(scene, lineup, new Array(lineup.length + LANES.length + 1).fill(MAX_CHANNEL), opts);
+  const least = zoomOf(scene, view);
   stack(scene, lineup, [], opts);
-  placeCards(byId, cards, opts.fold);
-  const main = mainLinks(scene);
+  return { scene, lineup, least, most: zoomOf(scene, view), finished: false };
+}
+
+const zoomOf = (scene: Scene, view: { w: number; h: number }) => Math.min(view.w / scene.w, view.h / scene.h);
+
+/** Cards, and channels with exactly the room their lines need. */
+function finish(draft: Draft, { links, main: mainOnes }: Parts, opts: LayoutOptions, view: { w: number; h: number }): void {
+  if (draft.finished) return;
+  const { scene, lineup } = draft;
+  const { boxes } = scene;
+  const cards = makeCards(scene);
+  scene.cards = [...cards.values()];
+  // The lines need no y to find their way, so: ask how many run in each channel, then make room for them.
+  placeCards(boxes, cards, opts.fold);
   const room: number[] = [];
-  const need = (tracks: number[], pitch: number) => tracks.forEach((n, i) => (room[i] = Math.max(room[i] ?? 0, Math.min(MAX_CHANNEL, n * pitch))));
-  if (main) need(route(scene.rows, boxSpots(scene), main.map(wire), { pitch: PITCH.main, dry: true }).tracks, PITCH.main);
-  if (!main || !opts.fold) {
-    const lines = links.length > MANY_LINES ? [] : links;
-    need(route(scene.rows, cardSpots(scene), lines.map(wire), { pitch: opts.fold ? PITCH.main : PITCH.detail, dry: true }).tracks, opts.fold ? PITCH.main : PITCH.detail);
-  }
+  const need = ({ plan, pitch }: Lines) => plan.tracks.forEach((n, i) => (room[i] = Math.max(room[i] ?? 0, Math.min(MAX_CHANNEL, n * pitch))));
+  const main = mainPlan(scene, mainOnes);
+  if (main) need(main);
+  if ((!main || !opts.fold) && links.length <= MANY_LINES) need(cardPlan(scene));
   stack(scene, lineup, room, opts);
-  placeCards(byId, cards, opts.fold);
-  return scene;
+  placeCards(boxes, cards, opts.fold);
+  draft.least = draft.most = zoomOf(scene, view);
+  draft.finished = true;
 }
 /** With more lines than this the channels are full anyway: counting tracks would only take time. */
 const MANY_LINES = 4000;
 
+/** Cards without a place yet; the boxes get their members in the order they will be drawn. */
+function makeCards({ boxes, links, fold }: Scene): Map<string, Card> {
+  const cards = new Map<string, Card>();
+  if (fold) {
+    for (const b of boxes) cards.set(b.id, { id: b.id, lane: b.lane, members: b.members, title: b.title, x: b.x, y: 0, w: b.w, h: b.h });
+    return cards;
+  }
+  // Towards what they are linked to. Column by column, so that the order also holds in the second line.
+  const pulled = new Map<string, { box: Box; sum: number; n: number }>();
+  for (const box of boxes) for (const n of box.members) pulled.set(n.id, { box, sum: 0, n: 0 });
+  for (const l of links) {
+    if (l.kind === 'nav') continue;
+    const [a, b] = [pulled.get(l.from)!, pulled.get(l.to)!];
+    if (a.box === b.box) continue;
+    a.sum += b.box.x + b.box.w / 2;
+    b.sum += a.box.x + a.box.w / 2;
+    a.n++;
+    b.n++;
+  }
+  const want = (n: FlowNode) => {
+    const p = pulled.get(n.id)!;
+    return p.n ? p.sum / p.n : 1e9;
+  };
+  for (const b of boxes) {
+    const sorted = b.members.map((n) => [want(n), n] as const).sort((m, n) => m[0] - n[0]).map((m) => m[1]);
+    const cols = columns(b.lane, sorted.length, cell(sorted));
+    let next = 0;
+    for (let c = 0; c < cols; c++) for (let i = c; i < sorted.length; i += cols) b.members[i] = sorted[next++];
+    for (const node of b.members) cards.set(node.id, { id: node.id, lane: b.lane, node, title: node.label, x: 0, y: 0, ...cardSize(node) });
+  }
+  return cards;
+}
+
 /** Cards of a box sit in a grid of equal cells, as big as its biggest card. */
 function cell(members: FlowNode[]): { w: number; h: number } {
-  const sizes = members.map(cardSize);
-  return { w: Math.max(...sizes.map((s) => s.w)), h: Math.max(...sizes.map((s) => s.h)) };
+  const most = { w: 0, h: 0 };
+  for (const n of members) {
+    const s = cardSize(n);
+    most.w = Math.max(most.w, s.w);
+    most.h = Math.max(most.h, s.h);
+  }
+  return most;
 }
 
 function columns(lane: Lane, n: number, s: { w: number; h: number }): number {
@@ -296,8 +340,10 @@ function sortRows(rows: Box[][], pulls: Pull[], width: number, gap: number): voi
   const near = new Map<Box, { box: Box; weight: number }[]>();
   for (const p of pulls) {
     const [a, b] = [byId.get(p.from)!, byId.get(p.to)!];
-    near.set(a, [...(near.get(a) ?? []), { box: b, weight: p.weight }]);
-    near.set(b, [...(near.get(b) ?? []), { box: a, weight: p.weight }]);
+    if (!near.has(a)) near.set(a, []);
+    if (!near.has(b)) near.set(b, []);
+    near.get(a)!.push({ box: b, weight: p.weight });
+    near.get(b)!.push({ box: a, weight: p.weight });
   }
   const center = (b: Box) => b.x + b.w / 2;
   const spread = (row: Box[]) => {
@@ -307,20 +353,41 @@ function sortRows(rows: Box[][], pulls: Pull[], width: number, gap: number): voi
       x += b.w + gap;
     }
   };
-  const length = (list: Box[]) => list.reduce((s, b) => s + (near.get(b) ?? []).reduce((t, n) => t + n.weight * Math.abs(center(n.box) - center(b)), 0), 0);
+  const length = (list: Box[]) => {
+    let sum = 0;
+    for (const b of list) {
+      const x = center(b);
+      let mine = 0;
+      for (const n of near.get(b) ?? []) mine += n.weight * Math.abs(center(n.box) - x);
+      sum += mine;
+    }
+    return sum;
+  };
+  /** The middle of what a box is linked to. */
+  const middle = (b: Box) => {
+    let sum = 0;
+    let weight = 0;
+    for (const n of near.get(b) ?? []) {
+      sum += n.weight * center(n.box);
+      weight += n.weight;
+    }
+    return weight ? sum / weight : center(b);
+  };
   rows.forEach(spread);
   const all = rows.flat();
   let best = rows.map((r) => [...r]);
   let least = length(all);
   for (let round = 0; round < 10; round++) {
+    let moved = false;
     for (const row of round % 2 ? [...rows].reverse() : rows) {
-      const want = new Map(row.map((b) => {
-        const n = near.get(b);
-        return [b, n ? n.reduce((s, e) => s + e.weight * center(e.box), 0) / n.reduce((s, e) => s + e.weight, 0) : center(b)];
-      }));
-      row.sort((a, b) => want.get(a)! - want.get(b)!);
+      const wanted = row.map((box) => ({ box, x: middle(box) })).sort((a, b) => a.x - b.x);
+      if (wanted.every(({ box }, i) => box === row[i])) continue;
+      wanted.forEach(({ box }, i) => (row[i] = box));
       spread(row);
+      moved = true;
     }
+    // Every row is content with the others as they stand, so another round would change nothing.
+    if (!moved) break;
     const now = length(all);
     if (now < least) [best, least] = [rows.map((r) => [...r]), now];
   }
@@ -385,8 +452,8 @@ function stack(scene: Scene, lineup: Box[][], room: number[], opts: LayoutOption
   scene.h = y;
 }
 
-function placeCards(boxes: Map<string, Box>, cards: Map<string, Card>, fold: boolean): void {
-  for (const b of boxes.values()) {
+function placeCards(boxes: Box[], cards: Map<string, Card>, fold: boolean): void {
+  for (const b of boxes) {
     if (fold) {
       Object.assign(cards.get(b.id)!, { x: b.x, y: b.y });
       continue;
@@ -480,8 +547,8 @@ const FEW_LINES = 24;
  * only the strongest. Returns null when the scene is simple enough to draw every line.
  */
 export function mainLines(scene: Scene): Curve[] | null {
-  const main = mainLinks(scene);
-  return main && draw(scene, boxSpots(scene), main, PITCH.main);
+  const main = mainPlan(scene);
+  return main && draw(scene, () => main, main.links, boxSpots);
 }
 
 function mainLinks(scene: Scene): Link[] | null {
@@ -537,18 +604,56 @@ export interface Curve {
   endArrow: boolean;
 }
 
+/** The paths are worked out when `d` is read for the first time, so lines nobody draws cost nothing. */
 export function curves(scene: Scene): Curve[] {
-  return draw(scene, cardSpots(scene), scene.links, scene.fold ? PITCH.main : PITCH.detail);
+  return draw(scene, () => cardPlan(scene), scene.links, cardSpots);
 }
 
-function draw(scene: Scene, spots: Map<string, Spot>, links: Link[], pitch: number): Curve[] {
-  const { paths } = route(scene.rows, spots, links.map(wire), { pitch });
+function draw(scene: Scene, lines: () => Lines, links: Link[], spots: (s: Scene) => Map<string, Spot>): Curve[] {
+  let path: ((i: number) => Pt[]) | undefined;
   return links.map((link, i) => {
-    const d = toPath(paths[i], pitch);
-    if (link.kind === 'nav') return { link, d, startArrow: false, endArrow: true };
-    // The database side is always the upper one. Read: data comes down. Write: data goes up.
-    return { link, d, startArrow: link.op !== 'read', endArrow: link.op !== 'write' };
+    const nav = link.kind === 'nav';
+    let d: string | undefined;
+    return {
+      link,
+      get d() {
+        path ??= lines().plan.at(scene.rows, spots(scene));
+        return (d ??= toPath(path(i), lines().pitch));
+      },
+      // The database side is always the upper one. Read: data comes down. Write: data goes up.
+      startArrow: !nav && link.op !== 'read',
+      endArrow: nav || link.op !== 'write',
+    };
   });
+}
+
+/** Lines with their way through the scene, all but the heights. */
+interface Lines {
+  links: Link[];
+  plan: Plan;
+  pitch: number;
+}
+/** The layout has to find the ways to know how much room they need. Kept, so that drawing starts from there. */
+const planned = new WeakMap<Scene, { main?: Lines | null; cards?: Lines }>();
+
+function plansOf(scene: Scene): { main?: Lines | null; cards?: Lines } {
+  if (!planned.has(scene)) planned.set(scene, {});
+  return planned.get(scene)!;
+}
+
+function mainPlan(scene: Scene, known?: Link[] | null): Lines | null {
+  const plans = plansOf(scene);
+  if (plans.main === undefined) {
+    const links = known === undefined ? mainLinks(scene) : known;
+    plans.main = links && { links, pitch: PITCH.main, plan: planRoute(scene.rows, boxSpots(scene), links.map(wire), PITCH.main) };
+  }
+  return plans.main;
+}
+
+function cardPlan(scene: Scene): Lines {
+  const { links } = scene;
+  const pitch = scene.fold ? PITCH.main : PITCH.detail;
+  return (plansOf(scene).cards ??= { links, pitch, plan: planRoute(scene.rows, cardSpots(scene), links.map(wire), pitch) });
 }
 
 /** A line starts where the data is. */

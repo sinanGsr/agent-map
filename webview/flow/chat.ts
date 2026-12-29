@@ -1,17 +1,18 @@
-// The chat under the map. It only shows and sends; the conversation itself lives in the extension.
-// Here: the frame (height, collapse, "Working…") and the messages. See chatList.ts and chatComposer.ts.
+// The chat at the right of the map. It only shows and sends; the conversation itself lives in the extension.
+// Here: the frame (width, folding away, "Working…") and the messages. See chatList.ts and chatComposer.ts.
 import type { ChatFromWebview, ChatStatus, ChatToWebview } from '../../src/shared/chat';
 import { createComposer } from './chatComposer';
 import { createDrop } from './chatDrop';
 import { icon } from './chatIcons';
 import { createList } from './chatList';
-import { chatHeight, collapses, elapsed, maxHeight } from './chatModel';
+import { chatWidth, elapsed, folds } from './chatModel';
 import { fill, h } from './dom';
 
 export interface ChatSaved {
   /** Text typed but not sent. */
   draft?: string;
-  height?: number;
+  /** Its width, as a part of the window. */
+  part?: number;
   collapsed?: boolean;
 }
 
@@ -25,6 +26,10 @@ export interface ChatHost {
 
 export interface Chat {
   el: HTMLElement;
+  /** Brings the chat back; shown only while it is folded away. */
+  opener: HTMLElement;
+  /** The "drop it here" sign. Covers the map too, so it must not be inside the chat. */
+  drop: HTMLElement;
   onMessage(msg: ChatToWebview): void;
 }
 
@@ -33,7 +38,7 @@ const KEY_STEP = 24;
 export function createChat(host: ChatHost): Chat {
   const saved: ChatSaved = { ...host.saved };
   const save = (change: ChatSaved) => host.save({ ...Object.assign(saved, change) });
-  let status: ChatStatus = { busy: false, mode: 'settings', model: '', effort: '' };
+  let status: ChatStatus = { busy: false, mode: 'auto', model: '', effort: '' };
 
   // ---------- parts ----------
 
@@ -45,20 +50,25 @@ export function createChat(host: ChatHost): Chat {
     focusLost: () => composer.focus(),
     changed: (question) => {
       // Claude stands still until this is answered, so it must not stay hidden.
-      if (question && saved.collapsed) save({ collapsed: false });
+      if (question) show(true);
       layout();
       drawWorking();
     },
   });
   const fresh = h('button', { type: 'button', class: 'c-tool', title: 'New chat', 'aria-label': 'New chat', onclick: () => {
-    save({ collapsed: false });
     host.post({ type: 'chatNew' });
     composer.focus();
   } }, icon('add'));
-  const fold = h('button', { type: 'button', class: 'c-tool c-fold', onclick: () => collapse(!saved.collapsed) }, icon('fold'));
+  const fold = h('button', { type: 'button', class: 'c-tool', title: 'Hide the chat', 'aria-label': 'Hide the chat', onclick: () => {
+    show(false);
+    opener.focus();
+  } }, icon('fold'));
+  const opener = h('button', { type: 'button', class: 'c-opener', title: 'Show the chat', onclick: () => {
+    show(true);
+    composer.focus();
+  } }, icon('chat'), 'Chat');
   const composer = createComposer({
     post(msg) {
-      if (msg.type === 'chatResume') save({ collapsed: false });
       host.post(msg);
       if (msg.type === 'chatSend') list.toBottom();
     },
@@ -67,84 +77,80 @@ export function createChat(host: ChatHost): Chat {
   }, saved.draft ?? '');
   const title = h('span', { class: 'c-title' });
   const head = h('div', { class: 'c-head' }, title, composer.history, fresh, fold);
-  const drop = createDrop({ files: composer.drop, uris: (uris) => host.post({ type: 'chatDropped', uris }) });
+  const intro = h('div', { class: 'c-intro' },
+    h('p', {}, 'Say what you want changed. Your Claude Code does the work, and the map shows where.'),
+    h('p', {}, h('b', {}, '@'), ' mentions a file, ', h('b', {}, '/'), ' lists the commands.'));
+  const drop = createDrop({ files: (files) => {
+    show(true);
+    composer.drop(files);
+  }, uris: (uris) => host.post({ type: 'chatDropped', uris }) });
   const working = h('div', { class: 'c-working' });
-  const handle = h('div', { class: 'c-handle', role: 'separator', tabindex: 0, 'aria-orientation': 'horizontal', 'aria-label': 'Resize the chat', title: 'Drag to resize, double-click to collapse' });
+  const handle = h('div', { class: 'c-handle', role: 'separator', tabindex: 0, 'aria-orientation': 'vertical', 'aria-label': 'Resize the chat', title: 'Drag to resize, double-click for the normal width' });
   const foot = h('div', { class: 'c-foot' }, h('div', { class: 'c-col' }, working, composer.el));
-  const el = h('section', { id: 'chat', 'aria-label': 'Chat with Claude Code' }, handle, head, list.el, foot, spoken, drop);
+  const el = h('section', { id: 'chat', 'aria-label': 'Chat with Claude Code' }, handle, head, list.el, intro, foot, spoken);
   el.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !e.isComposing && status.busy) host.post({ type: 'chatStop' });
   });
 
-  // ---------- height ----------
+  // ---------- width ----------
 
-  /** An empty conversation shows only the composer: the map keeps its room. */
   function layout(): void {
     const empty = list.empty();
-    const closed = empty || !!saved.collapsed;
-    const fixed = foot.offsetHeight + head.offsetHeight;
-    const height = chatHeight(saved.height, window.innerHeight, fixed);
+    const width = chatWidth(saved.part, window.innerWidth);
     title.textContent = list.prompts()[0]?.replace(/\s+/g, ' ') ?? 'Chat with your Claude Code';
-    list.el.hidden = closed;
-    el.style.height = closed ? 'auto' : `${height}px`;
-    handle.hidden = fresh.hidden = fold.hidden = empty;
-    fold.classList.toggle('up', closed);
-    fold.title = closed ? 'Show the conversation' : 'Hide the conversation';
-    fold.setAttribute('aria-label', fold.title);
-    fold.setAttribute('aria-expanded', String(!closed));
-    handle.setAttribute('aria-valuemin', String(fixed));
-    handle.setAttribute('aria-valuemax', String(maxHeight(window.innerHeight)));
-    handle.setAttribute('aria-valuenow', String(closed ? fixed : height));
+    list.el.hidden = fresh.hidden = empty;
+    intro.hidden = !empty;
+    el.hidden = !!saved.collapsed;
+    opener.hidden = !saved.collapsed;
+    el.style.width = `${width}px`;
+    handle.setAttribute('aria-valuemin', String(chatWidth(0, window.innerWidth)));
+    handle.setAttribute('aria-valuemax', String(chatWidth(1, window.innerWidth)));
+    handle.setAttribute('aria-valuenow', String(width));
   }
-  const collapse = (collapsed: boolean) => {
-    save({ collapsed });
+  function show(open: boolean): void {
+    if (open === !saved.collapsed) return;
+    save({ collapsed: !open });
     layout();
-  };
-  function resize(height: number): void {
-    if (collapses(height, foot.offsetHeight + head.offsetHeight)) saved.collapsed = true; // the height from before comes back later
-    else {
-      saved.collapsed = false;
-      saved.height = Math.min(Math.round(height), maxHeight(window.innerHeight));
-    }
+  }
+  function resize(width: number): void {
+    saved.collapsed = folds(width);
+    if (!saved.collapsed) saved.part = chatWidth(width / window.innerWidth, window.innerWidth) / window.innerWidth;
     layout();
   }
   handle.addEventListener('pointerdown', (e) => {
     if (e.button) return;
-    const from = { y: e.clientY, height: el.offsetHeight };
+    const from = { x: e.clientX, width: el.offsetWidth, part: saved.part };
     handle.setPointerCapture(e.pointerId);
     const move = (m: PointerEvent) => {
-      if (m.clientY !== from.y || handle.classList.contains('on')) {
+      if (m.clientX !== from.x || handle.classList.contains('on')) {
         handle.classList.add('on');
-        resize(from.height + from.y - m.clientY);
+        resize(from.width + from.x - m.clientX);
       }
     };
     handle.addEventListener('pointermove', move);
-    // Also fires when the pointer is cancelled.
+    // Also fires when the pointer is cancelled, or when the panel folds away under it.
     handle.addEventListener('lostpointercapture', () => {
       handle.removeEventListener('pointermove', move);
       handle.classList.remove('on');
+      if (saved.collapsed) saved.part = from.part; // not the last narrow width on the way out
       save({});
     }, { once: true });
   });
-  handle.addEventListener('dblclick', () => collapse(!saved.collapsed));
-  handle.addEventListener('keydown', (e) => {
-    const step = { ArrowUp: KEY_STEP, ArrowDown: -KEY_STEP }[e.key];
-    if (step) {
-      // From "collapsed" the first step up must open it, however small the step.
-      if (saved.collapsed && step > 0) saved.collapsed = false;
-      else if (!saved.collapsed) resize(el.offsetHeight + step);
-    } else if (e.key === 'Home') saved.collapsed = true;
-    else if (e.key === 'End') resize(maxHeight(window.innerHeight));
-    else if (e.key === 'Enter') saved.collapsed = !saved.collapsed;
-    else return;
-    e.preventDefault();
+  handle.addEventListener('dblclick', () => {
+    saved.part = undefined;
     save({});
     layout();
   });
+  handle.addEventListener('keydown', (e) => {
+    const step = { ArrowLeft: KEY_STEP, ArrowRight: -KEY_STEP }[e.key];
+    if (step) resize(el.offsetWidth + step);
+    else if (e.key === 'Home') resize(chatWidth(0, window.innerWidth));
+    else if (e.key === 'End') resize(window.innerWidth);
+    else return;
+    e.preventDefault();
+    save({});
+  });
   window.addEventListener('resize', layout);
-  // A longer draft makes the composer higher; it must never be cut off.
-  // In the next frame: changing sizes inside the observer makes the browser report a loop.
-  new ResizeObserver(() => requestAnimationFrame(layout)).observe(foot);
 
   // ---------- "Working…" ----------
 
@@ -177,6 +183,8 @@ export function createChat(host: ChatHost): Chat {
   layout();
   return {
     el,
+    opener,
+    drop,
     onMessage(msg) {
       switch (msg.type) {
         case 'chat':
@@ -191,6 +199,11 @@ export function createChat(host: ChatHost): Chat {
           break;
         case 'agentStep':
           break; // for the cursor on the map
+        case 'chatInsert':
+        case 'chatImage':
+          show(true); // something was added to the message
+          composer.onMessage(msg);
+          break;
         default:
           composer.onMessage(msg);
       }

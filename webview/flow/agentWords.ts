@@ -24,7 +24,7 @@ export function say(step: MapStep, target: AgentTarget, s: Scenery): string {
   if (step.action === 'think') return 'Thinking';
   if (step.action === 'search') return 'Searching the code';
   if (step.action === 'run') return 'Running a command';
-  if (step.action === 'wait') return 'Answer in the chat below ↓';
+  if (step.action === 'wait') return 'Answer in the chat →';
   if (step.action === 'done') return 'Done';
   const verb = VERB[step.action]!;
   if (!step.file) return step.action === 'read' ? 'Reading a file' : step.action === 'create' ? 'Creating a file' : 'Editing a file';

@@ -1,14 +1,61 @@
 // Runs the user's own Claude Code once, read-only, and returns its answer. The extension itself never
 // talks to the network: this uses the program and the account the user already has.
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
-/** VS Code started from the Dock does not see the shell's PATH, so look in the usual places too. */
+/** Where Claude's own editor extension is installed. It brings its own Claude Code. Set in extension.ts,
+    because this file does not know `vscode`. */
+let editorExtension: () => string | undefined = () => undefined;
+export function lookInEditorExtension(dir: () => string | undefined): void {
+  editorExtension = dir;
+}
+
+/** The newest Claude Code on this computer. There are often two, updated separately: one for the terminal,
+    one inside Claude's editor extension. An old one does not know the newest models. */
 export function findClaude(): string {
-  const candidates = [join(homedir(), '.local/bin/claude'), join(homedir(), '.claude/local/claude'), '/opt/homebrew/bin/claude', '/usr/local/bin/claude'];
-  return candidates.find((p) => existsSync(p)) ?? 'claude';
+  // VS Code started from the Dock does not see the shell's PATH, so look in the usual places.
+  const found = [join(homedir(), '.local/bin/claude'), join(homedir(), '.claude/local/claude'), '/opt/homebrew/bin/claude', '/usr/local/bin/claude'];
+  const dir = editorExtension();
+  if (dir) found.push(join(dir, 'resources/native-binary', process.platform === 'win32' ? 'claude.exe' : 'claude'));
+  return newest(found.filter((p) => existsSync(p)).map((path) => ({ path, version: versionOf(path) }))) ?? 'claude';
+}
+
+/** Changes when another Claude Code is used, also when the same one was updated in place. */
+export function claudeIdentity(): string {
+  const path = findClaude();
+  return `${path} ${versionOf(path)}`;
+}
+
+/** On a tie, or when no version is known, the first one. */
+export function newest(found: { path: string; version: string }[]): string | undefined {
+  const parts = (v: string) => (v || '0').split('.').map(Number);
+  const compare = (a: string, b: string) => {
+    const [x, y] = [parts(a), parts(b)];
+    return x[0] - y[0] || (x[1] ?? 0) - (y[1] ?? 0) || (x[2] ?? 0) - (y[2] ?? 0);
+  };
+  return found.reduce<{ path: string; version: string } | undefined>((best, f) => (best && compare(f.version, best.version) <= 0 ? best : f), undefined)?.path;
+}
+
+/** Read from the files, because asking the program itself takes a moment. '' = unknown. */
+export function versionOf(path: string): string {
+  try {
+    const real = realpathSync(path);
+    // The installer links to .../versions/2.1.322, Homebrew to .../claude-code/2.1.322/claude.
+    const inPath = /[\\/](\d+\.\d+\.\d+)(?=[\\/]|$)/.exec(real);
+    if (inPath) return inPath[1];
+    // npm and the editor extension: a package.json one to three folders up.
+    for (let dir = dirname(real), i = 0; i < 4; i++, dir = dirname(dir)) {
+      const file = join(dir, 'package.json');
+      if (!existsSync(file)) continue;
+      const pkg = JSON.parse(readFileSync(file, 'utf8')) as { name?: string; version?: string };
+      if (pkg.name?.includes('claude-code')) return /^\d+\.\d+\.\d+/.exec(pkg.version ?? '')?.[0] ?? '';
+    }
+  } catch {
+    // Not readable: then it only counts when there is no other.
+  }
+  return '';
 }
 
 export const CLAUDE_ARGS = [

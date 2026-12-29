@@ -1,6 +1,6 @@
 // The card for "may I?" (Allow / Deny) and for a question with options from Claude.
 import type { ChatItem, ChatQuestion } from '../../src/shared/chat';
-import { answersOf, lineDiff, type Pick } from './chatModel';
+import { answersOf, lineDiff, type DiffLine, type Pick } from './chatModel';
 import { h } from './dom';
 import { createMarkdown } from './markdown';
 
@@ -49,20 +49,37 @@ function allowBody(p: Permission, send: Answer): HTMLElement[] {
   }
   // Above the diff: it changes how the diff is to be read.
   for (const note of p.notes ?? []) parts.push(h('div', { class: 'c-asknote' }, note));
-  if (p.diff) parts.push(diffView(p.diff));
-  parts.push(h('div', { class: 'c-askbuttons' },
-    h('button', { type: 'button', class: 'c-primary', onclick: () => send(true) }, 'Allow'),
-    h('button', { type: 'button', class: 'c-second', onclick: () => send(false) }, 'Deny')));
+  const allow = h('button', { type: 'button', class: 'c-primary', onclick: () => send(true) }, 'Allow');
+  const deny = h('button', { type: 'button', class: 'c-second', onclick: () => send(false) }, 'Deny');
+  if (p.diff) {
+    // Nobody should allow what is not on the screen yet. Deny is always possible.
+    allow.disabled = true;
+    parts.push(diffView(p.diff, () => (allow.disabled = deny.disabled))); // both off: denied in the meantime
+  }
+  parts.push(h('div', { class: 'c-askbuttons' }, allow, deny));
   return parts;
 }
 
 const SIGN_NAMES = { '+': 'added: ', '-': 'removed: ', ' ': '' };
-function diffView(diff: { before: string; after: string }): HTMLElement {
-  return h('div', { class: 'c-diff', tabindex: 0, role: 'group', 'aria-label': 'The change' },
-    h('div', {}, ...lineDiff(diff.before, diff.after).map((l) =>
-      h('div', { class: l.sign === '+' ? 'add' : l.sign === '-' ? 'del' : 'same' },
-        h('span', { class: 'c-sr' }, SIGN_NAMES[l.sign]), h('i', { 'aria-hidden': 'true' }, l.sign), l.text || ' '))));
+/** Far more than the card shows without scrolling. */
+const DIFF_CHUNK = 250;
+/** `complete`: every line is there. For a normal change that is before this returns. */
+function diffView(diff: { before: string; after: string }, complete: () => void): HTMLElement {
+  const lines = lineDiff(diff.before, diff.after);
+  const body = h('div');
+  // Thousands of lines at once would freeze the page: the rest follows right after, piece by piece.
+  const more = (from: number) => {
+    // Each piece in its own element, so the ones before it need no new layout.
+    body.append(h('div', { class: 'c-lines' }, ...lines.slice(from, from + DIFF_CHUNK).map(diffLine)));
+    if (from + DIFF_CHUNK < lines.length) setTimeout(() => more(from + DIFF_CHUNK));
+    else complete();
+  };
+  more(0);
+  return h('div', { class: 'c-diff', tabindex: 0, role: 'group', 'aria-label': 'The change' }, body);
 }
+const diffLine = (l: DiffLine) =>
+  h('div', { class: l.sign === '+' ? 'add' : l.sign === '-' ? 'del' : 'same' },
+    h('span', { class: 'c-sr' }, SIGN_NAMES[l.sign]), h('i', { 'aria-hidden': 'true' }, l.sign), l.text || ' ');
 
 function questionBody(id: string, questions: ChatQuestion[], send: Answer): HTMLElement[] {
   const groups = questions.map((q, i) => questionGroup(`${id}-${i}`, q, () => check(), () => submitNow()));

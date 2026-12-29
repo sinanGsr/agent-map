@@ -40,14 +40,14 @@ vi.mock('../src/chat/session', () => ({
   },
 }));
 
-import { ChatService } from '../src/chat/chatService';
+import { ChatService, streamPause } from '../src/chat/chatService';
 
-function setup() {
-  const store = new Map<string, unknown>();
+function setup(store = new Map<string, unknown>()) {
   const events: any[] = [];
+  const owned = new Set<string>();
   const roots = [{ key: 'app', dir: '/app' }, { key: 'api', dir: '/api' }];
   const flow = {
-    agent: { folder: { uri: { fsPath: '/app' } }, applyEvent: (e: unknown) => events.push(e) },
+    agent: { folder: { uri: { fsPath: '/app' } }, applyEvent: (e: unknown) => events.push(e), ownSession: (id: string, own = true) => own ? owned.add(id) : owned.delete(id), chooseSource: async () => {} },
     roots: () => roots,
     keyFor: ({ fsPath }: { fsPath: string }) => (fsPath.startsWith('/app/') ? fsPath.slice(1) : undefined),
   };
@@ -61,7 +61,7 @@ function setup() {
   };
   const texts = () => (chat.snapshot()[0] as any).items.map((i: any) => i.text ?? i.kind);
   const status = () => (chat.snapshot()[0] as any).status;
-  return { chat, events, posts, send, texts, status, roots };
+  return { store, owned, chat, events, posts, send, texts, status, roots, flow };
 }
 
 const init = { type: 'system', subtype: 'init', session_id: 's1' };
@@ -85,6 +85,40 @@ describe('ChatService', () => {
     expect(fake.sessions[0].said).toEqual(['  make it blue ', 'and bold']);
     expect(t.status().busy).toBe(true);
     expect(t.chat.snapshot()[1]).toMatchObject({ type: 'agentStep', step: { action: 'think' } });
+  });
+
+  it('starts in auto mode, says so before it starts, and keeps another choice', async () => {
+    const t = setup();
+    await t.send('hi');
+    expect(fake.asked[0]).toContain('without asking you each time');
+    expect(fake.sessions[0].o.mode).toBe('auto');
+    t.chat.handle({ type: 'chatMode', mode: 'ask' });
+    expect(setup(t.store).status().mode).toBe('ask');
+  });
+
+  it('shows the mode that is really on when auto is not allowed', async () => {
+    const t = setup();
+    await t.send('hi');
+    fake.sessions[0].feed({ ...init, permissionMode: 'default' });
+    expect(t.status().mode).toBe('ask');
+    expect(setup(t.store).status().mode).toBe('auto'); // not the user's choice, so not kept
+  });
+
+  it('tells which session is its own', async () => {
+    const t = setup();
+    await t.send('hi');
+    fake.sessions[0].feed(init, result);
+    expect([...t.owned]).toEqual(['s1']);
+  });
+
+  it('forgets the models of another Claude Code', async () => {
+    const t = setup();
+    await t.send('hi');
+    fake.sessions[0].reply('initialize', { models: [{ value: 'opus' }] });
+    const info = (s: Map<string, unknown>) => (setup(s).chat.snapshot().find((m) => m.type === 'chatInfo') as any).info;
+    expect(info(t.store)?.models).toHaveLength(1);
+    t.store.set('agentMap.chat.askedClaude', '/old/claude 2.1.322');
+    expect(info(t.store)).toBeNull();
   });
 
   it('starts nothing without consent or trust, and keeps the text', async () => {
@@ -173,7 +207,7 @@ describe('ChatService', () => {
     fake.sessions[0].feed(init);
     t.chat.handle({ type: 'chatNew' });
     expect(fake.sessions[0].ended).toBe('now');
-    expect(t.chat.snapshot()[0]).toMatchObject({ type: 'chat', items: [], status: { busy: false, mode: 'settings' } });
+    expect(t.chat.snapshot()[0]).toMatchObject({ type: 'chat', items: [], status: { busy: false, mode: 'auto' } });
     await t.send('y');
     expect(fake.sessions[1].o.resume).toBeUndefined();
   });
@@ -267,5 +301,24 @@ describe('ChatService', () => {
     await vi.advanceTimersByTimeAsync(60);
     expect(t.posts).toHaveLength(1);
     expect(t.posts[0]).toMatchObject({ item: { text: 'a'.repeat(20) } });
+  });
+
+  it('sends a long text less often', () => {
+    expect([0, 30_000, 1_000_000].map(streamPause)).toEqual([50, 125, 400]);
+  });
+
+  it('answers only the last of several file searches', async () => {
+    const { chat, posts, flow } = setup();
+    let listed = () => {};
+    const ready = new Promise<void>((done) => (listed = done));
+    (flow.agent as any).files = { ready: () => ready, all: () => [['src/booking.ts', 1], ['src/bar.ts', 1]] };
+    const found = () => posts.filter((p) => p.type === 'chatFiles').map((p: any) => [p.query, p.files.length]);
+    for (const query of ['b', 'bo', 'b', 'boo']) chat.handle({ type: 'chatFiles', query }); // typed during the first scan
+    listed();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(found()).toEqual([['boo', 1]]);
+    chat.handle({ type: 'chatFiles', query: 'boo' });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(found()).toHaveLength(2);
   });
 });

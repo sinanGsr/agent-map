@@ -1,133 +1,156 @@
 // Reads the source files of all roots and turns them into a graph. Runs in a worker thread (worker.ts),
 // or directly from a test. Uses plain `fs`, not the VS Code API, which workers do not have.
-import { promises as fs, type Dirent } from 'node:fs';
 import * as path from 'node:path';
-import { isExcluded } from '../model/exclude';
 import { isHidden } from '../model/hidden';
 import type { FlowGraph, FlowRoot } from '../shared/flow';
+import { StringPool } from './compact';
+import { AT_ONCE, Disk } from './disk';
 import { extract, LANG_BY_EXT, type FileFacts } from './extract';
 import { buildGraph } from './link';
+import { MANIFEST, mapLimit, Walker } from './walk';
+
+export { mapLimit } from './walk';
 
 export interface ScanRoot {
   key: string;
   dir: string;
 }
 
-const MAX_FILES = 12_000;
+/** What the file watcher saw since the last scan, as file keys ("<root>/<path>"). */
+export interface Changes {
+  /** Files with new content. */
+  edited: string[];
+  /** Files or folders that came or went. */
+  moved: string[];
+}
+
 const MAX_BYTES = 600_000;
-/** Files read at the same time. More gains nothing and costs memory. */
-const AT_ONCE = 32;
-/** Languages we cannot read, to say so instead of "nothing found". */
-const UNREAD: Record<string, string> = {
-  rb: 'Ruby', cs: 'C#', vb: 'Visual Basic', fs: 'F#', rs: 'Rust', astro: 'Astro', ex: 'Elixir', exs: 'Elixir', erl: 'Erlang', scala: 'Scala', clj: 'Clojure',
-  c: 'C or C++', cc: 'C or C++', cpp: 'C or C++', hpp: 'C or C++', m: 'Objective-C', lua: 'Lua', r: 'R', jl: 'Julia', hs: 'Haskell', zig: 'Zig', html: 'plain HTML',
-};
-const MANIFEST = /^(package\.json|pubspec\.yaml|go\.mod|requirements\.txt|pyproject\.toml|composer\.json)$/;
-/** Tests and generated code show links that do not exist in the running app. */
-const SKIP = /(\.(test|spec|stories|d|g|freezed|gr|config|mocks?|min)\.\w+$)|_test\.(go|dart|py)$|(^|\/)(tests?|__tests__|__mocks__|integration_test|testing|e2e|mocks|fixtures|vendor|rollback|venv|\.venv|site-packages|Pods|\.[\w-]+)\//;
 
 interface Entry {
   stamp: string;
+  /** Null: nothing to see in it (too big, or compiled output). */
   facts: FileFacts | null;
+  manifest?: string;
 }
 
 /** Parsed files survive between scans, so after an edit only the changed files are read again. */
 export class FlowScanner {
   private cache = new Map<string, Entry>();
+  private walkers: Walker[] = [];
+  /** Folders and hidden paths of the last scan. */
+  private input = '';
+  /** The last graph, as long as nothing it was made from has changed. */
+  private graph: FlowGraph | undefined;
+  private readonly strings = new StringPool();
 
-  async scan(roots: ScanRoot[], hidden: string[]): Promise<FlowGraph> {
+  constructor(private readonly disk = new Disk()) {}
+
+  /**
+   * Without `changes` every file is looked at (its date and size). With them only those files are: for a big project
+   * that is thousands of disk accesses less per edit. Gives the very same object back when nothing changed.
+   */
+  async scan(roots: ScanRoot[], hidden: string[], changes?: Changes): Promise<FlowGraph> {
+    const input = JSON.stringify([roots, hidden]);
+    if (input !== this.input) {
+      changes = undefined;
+      this.graph = undefined;
+      this.input = input;
+      this.strings.clear();
+    }
+    if (!changes) {
+      this.walkers = roots.map((root) => new Walker(root.dir, this.disk, (rel) => isHidden(`${root.key}/${rel}`, hidden)));
+    }
+    try {
+      return await this.update(roots, changes);
+    } catch (err) {
+      this.input = ''; // half done: look at everything next time
+      throw err;
+    }
+  }
+
+  private async update(roots: ScanRoot[], changes: Changes | undefined): Promise<FlowGraph> {
     const files = new Map<string, FileFacts>();
     const manifests = new Map<string, string>();
     const next: typeof this.cache = new Map();
     const unread = new Map<string, number>();
+    const touched = new Set(changes && [...changes.edited, ...changes.moved]);
     let limit = 0;
 
-    for (const root of roots) {
-      const { paths, cut } = await walk(root.dir, (rel) => isHidden(`${root.key}/${rel}`, hidden), unread);
+    for (const [n, root] of roots.entries()) {
+      const prefix = root.key + '/';
+      const walker = this.walkers[n];
+      if (changes) {
+        // An edit of a file we never saw: its creation was missed.
+        const moved = [...changes.moved, ...changes.edited.filter((k) => !this.cache.has(k))];
+        walker.forget(moved.filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length)));
+      }
+      const { paths, cut, unread: here, fresh } = await walker.walk();
+      for (const [language, count] of here) unread.set(language, (unread.get(language) ?? 0) + count);
       if (cut) limit += paths.length;
-      const read = await mapLimit(paths, AT_ONCE, (rel) => this.read(`${root.key}/${rel}`, path.join(root.dir, rel)));
+
+      const keys = paths.map((rel) => prefix + rel);
+      const look = (i: number) => fresh.size > 0 && fresh.has(paths[i].slice(0, Math.max(0, paths[i].lastIndexOf('/'))));
+      const open: number[] = [];
+      keys.forEach((key, i) => {
+        if (!changes || touched.has(key) || !this.cache.has(key) || look(i)) open.push(i);
+      });
+      const read = new Map<number, Entry | undefined>();
+      await mapLimit(open, AT_ONCE, async (i) => void read.set(i, await this.read(keys[i], path.join(root.dir, paths[i]), touched.has(keys[i]))));
+
       // Filled in listing order, whatever finished first: the same code must always give the same graph.
-      paths.forEach((rel, i) => {
-        const key = `${root.key}/${rel}`;
-        const file = read[i];
-        if (file?.manifest !== undefined) manifests.set(key, file.manifest);
-        if (!file?.entry) return;
-        next.set(key, file.entry);
-        if (file.entry.facts) files.set(key, file.entry.facts);
+      keys.forEach((key, i) => {
+        const entry = read.has(i) ? read.get(i) : this.cache.get(key);
+        if (!entry) return;
+        next.set(key, entry);
+        if (entry.manifest !== undefined) manifests.set(key, entry.manifest);
+        if (entry.facts) files.set(key, entry.facts);
       });
     }
+
+    const [most] = [...unread].sort((a, b) => b[1] - a[1]);
+    const before = this.graph;
+    const same = before && this.sameFiles(next) && before.limit === (limit || undefined) &&
+      before.unread?.language === most?.[0] && before.unread?.files === most?.[1];
     this.cache = next;
+    if (same) return before;
+
     const graph = buildGraph({ files, manifests });
     graph.roots = roots.map((r): FlowRoot => ({ key: r.key, stack: stackOf(r.key, manifests) }));
     if (limit) graph.limit = limit;
-    const [most] = [...unread].sort((a, b) => b[1] - a[1]);
     if (most) graph.unread = { language: most[0], files: most[1] };
-    return graph;
+    return (this.graph = graph);
   }
 
-  private async read(key: string, abs: string): Promise<{ manifest?: string; entry?: Entry } | undefined> {
+  /** The same files in the same order, with the same facts: read() keeps the old ones if nothing new is in them. */
+  private sameFiles(next: Map<string, Entry>): boolean {
+    if (next.size !== this.cache.size) return false;
+    const old = this.cache.entries();
+    for (const [key, entry] of next) {
+      const [oldKey, was] = old.next().value!;
+      if (key !== oldKey || entry.facts !== was.facts || entry.manifest !== was.manifest) return false;
+    }
+    return true;
+  }
+
+  /** `force`: the watcher saw a change, so read it even if date and size are the same. */
+  private async read(key: string, abs: string, force: boolean): Promise<Entry | undefined> {
     const name = path.basename(abs);
     try {
-      if (MANIFEST.test(name)) return { manifest: await fs.readFile(abs, 'utf8') };
-      const stat = await fs.stat(abs);
-      if (stat.size > MAX_BYTES) return undefined;
+      const stat = await this.disk.stat(abs);
       const stamp = `${stat.mtimeMs}:${stat.size}`;
       const known = this.cache.get(key);
-      if (known?.stamp === stamp) return { entry: known };
-      const text = await fs.readFile(abs, 'utf8');
+      if (!force && known?.stamp === stamp) return known;
+      if (MANIFEST.test(name)) return { stamp, facts: null, manifest: await this.disk.read(abs) };
+      if (stat.size > MAX_BYTES) return { stamp, facts: null };
+      const text = await this.disk.read(abs);
       // Compiled output next to its source (functions/lib/index.js) would double every endpoint.
       const compiled = /\/\/# sourceMappingURL=\S+\s*$/.test(text.slice(-300));
-      return { entry: { stamp, facts: compiled ? null : extract(text, LANG_BY_EXT[name.split('.').pop()!]) } };
+      const facts = compiled ? null : this.strings.compact(extract(text, LANG_BY_EXT[name.split('.').pop()!]));
+      // Most edits inside a line change nothing the map shows. Then nothing has to be linked again.
+      if (facts && known?.facts && JSON.stringify(facts) === JSON.stringify(known.facts)) return { stamp, facts: known.facts };
+      return { stamp, facts };
     } catch {
       return undefined; // deleted or unreadable since the folder was listed: leave it out
-    }
-  }
-}
-
-/** Like Promise.all(items.map(run)), with at most `limit` running. Results keep the order of the items. */
-export async function mapLimit<T, R>(items: T[], limit: number, run: (item: T) => Promise<R>): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let next = 0;
-  const lane = async () => {
-    while (next < items.length) {
-      const i = next++;
-      out[i] = await run(items[i]);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
-  return out;
-}
-
-/** `cut`: there was more than MAX_FILES. Hidden folders are not even entered, so hiding some makes room. */
-async function walk(root: string, skip: (rel: string) => boolean, unread: Map<string, number>): Promise<{ paths: string[]; cut: boolean }> {
-  const out: string[] = [];
-  // Level by level. All folders of a level are listed at once, then handled in order.
-  let level = [''];
-  while (level.length && out.length < MAX_FILES) {
-    const listed = await mapLimit(level, AT_ONCE, (dir) => fs.readdir(path.join(root, dir), { withFileTypes: true }).catch(() => []));
-    const deeper: string[] = [];
-    for (const [i, entries] of listed.entries()) {
-      if (out.length >= MAX_FILES) return { paths: out, cut: true };
-      collect(level[i], entries, out, deeper, skip, unread);
-    }
-    level = deeper;
-  }
-  return { paths: out, cut: level.length > 0 };
-}
-
-function collect(dir: string, entries: Dirent[], out: string[], deeper: string[], skip: (rel: string) => boolean, unread: Map<string, number>): void {
-  // Flutter and React Native keep generated native projects next to the real app.
-  const wrapped = entries.some((e) => e.name === 'pubspec.yaml' || e.name === 'package.json');
-  for (const e of entries) {
-    if (wrapped && e.isDirectory() && /^(android|ios|macos|windows|linux)$/.test(e.name)) continue;
-    const rel = dir ? `${dir}/${e.name}` : e.name;
-    if (skip(rel)) continue;
-    if (e.isDirectory()) {
-      if (!isExcluded(rel) && !SKIP.test(rel + '/')) deeper.push(rel);
-    } else if (e.isFile()) {
-      const ext = e.name.slice(e.name.lastIndexOf('.') + 1);
-      if (MANIFEST.test(e.name) || (LANG_BY_EXT[ext] && !SKIP.test(rel))) out.push(rel);
-      else if (UNREAD[ext] && !isExcluded(rel)) unread.set(UNREAD[ext], (unread.get(UNREAD[ext]) ?? 0) + 1);
     }
   }
 }

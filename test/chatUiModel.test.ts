@@ -1,15 +1,28 @@
 import { describe, expect, it } from 'vitest';
-import { answersOf, chatHeight, collapses, elapsed, lineDiff } from '../webview/flow/chatModel';
+import { answersOf, chatWidth, elapsed, folds, lineDiff, modelLabel, modelName } from '../webview/flow/chatModel';
 
-describe('chat height', () => {
-  it('is about a third by default and never above 70%', () => {
-    expect(chatHeight(undefined, 1000, 90)).toBe(340);
-    expect(chatHeight(5000, 1000, 90)).toBe(700);
+describe('chat width', () => {
+  it('is 28% by default, never above half, and never too narrow for its buttons', () => {
+    expect(chatWidth(undefined, 1500)).toBe(420);
+    expect(chatWidth(0.9, 1500)).toBe(750);
+    expect(chatWidth(0.05, 1500)).toBe(280);
+    expect(chatWidth(undefined, 700)).toBe(280);
   });
-  it('always leaves room for the composer', () => {
-    expect(chatHeight(10, 1000, 90)).toBeGreaterThan(90);
-    expect(collapses(100, 90)).toBe(true);
-    expect(collapses(200, 90)).toBe(false);
+  it('folds away when dragged to the edge', () => {
+    expect([100, 250].map(folds)).toEqual([true, false]);
+  });
+});
+
+describe('model names', () => {
+  const m = (name: string, hint: string, value = name) => ({ value, id: `id-${value}`, name, hint, efforts: [], auto: true });
+  it('say the version', () => {
+    expect(modelName(m('Opus', 'Opus 5.6 · For complex work'))).toEqual({ name: 'Opus 5.6', hint: 'For complex work' });
+    const info = { models: [m('Default (recommended)', 'Opus 5.6 · For complex work', 'default')], commands: [] };
+    expect(modelLabel(info, { busy: false, mode: 'settings', model: 'default', effort: '' })).toBe('Opus 5.6');
+  });
+  it('stay as they are when the description says something else', () => {
+    expect(modelName(m('Custom', 'Set by your company · internal')).name).toBe('Custom');
+    expect(modelName(m('Custom', '')).name).toBe('Custom');
   });
 });
 

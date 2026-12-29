@@ -6,11 +6,14 @@ import { activityUpTo } from '../replay';
 import { createAgent } from './agent';
 import { nodesTouched, sharedBy } from './agentTarget';
 import { asStep } from './agentTrail';
+import { createBigMap } from './bigMap';
 import { createChat, type ChatSaved } from './chat';
 import { fill, h, type Child } from './dom';
 import { affected, impactOf, nodesOfFile, type Impact } from './impact';
 import { preview, thumbnail } from './preview';
-import { curves, FOLD_ABOVE, layout, mainLines, pathThrough, SHOWN_COLUMNS, subgraph, type Card, type Curve, type Scene } from './layout';
+import { curves, FOLD_ABOVE, layout, mainLines, pathThrough, SHOWN_COLUMNS, subgraph, type Box, type Card, type Curve, type Scene } from './layout';
+import { sameDrawing, sameNode, samePlaces } from './sameDrawing';
+import { BIG_ABOVE, isBig, lineStyle, type Level } from './visible';
 
 /** Part of the map being looked at: node ids and a name for the breadcrumb. */
 interface Focus {
@@ -48,7 +51,7 @@ const search = h('input', { id: 'search', type: 'search', placeholder: 'Find a s
 const results = h('div', { id: 'results', hidden: true });
 const allBtn = h('button', { onclick: () => toggleAll() }, 'Show everything');
 const navBtn = h('button', { title: 'Arrows between screens', onclick: () => { showNav = !showNav; save(); render(false); } }, 'Screen arrows');
-const linesBtn = h('button', { onclick: () => { allLines = !allLines; save(); lineDetail(); } }, 'All arrows');
+const linesBtn = h('button', { onclick: () => { allLines = !allLines; save(); lineDetail(); apply(); } }, 'All arrows');
 const aiBtn = h('button', { onclick: () => vscode.postMessage({ type: 'connectAi' }) }, 'Find missing links');
 const view = h('main', { id: 'view' });
 const world = h('div', { id: 'world' });
@@ -85,8 +88,8 @@ const chat = createChat({
 });
 document.getElementById('app')!.append(
   h('header', { id: 'bar' }, crumbs, h('div', { id: 'find' }, search, results), allBtn, linesBtn, navBtn,
-    h('button', { onclick: () => vscode.postMessage({ type: 'linkFolder' }), title: 'Backend or frontend in another folder? Add it to the map' }, 'Add folder'), aiBtn),
-  view, details, status, chat.el,
+    h('button', { onclick: () => vscode.postMessage({ type: 'linkFolder' }), title: 'Backend or frontend in another folder? Add it to the map' }, 'Add folder'), aiBtn, chat.opener),
+  view, details, status, chat.el, chat.drop,
 );
 
 // ---------- state ----------
@@ -113,7 +116,22 @@ let failed = false;
 let scene: Scene | null = null;
 let shown: FlowGraph | null = null;
 let drawn: { curve: Curve; path: SVGElement }[] = [];
+/** Only what is in the page: on a big map that is what can be seen (bigMap.ts). Ask `cardsById` whether a card exists. */
 const cardEls = new Map<string, HTMLElement>();
+const boxEls = new Map<string, HTMLElement>();
+let cardsById = new Map<string, Card>();
+/** Size of the map area the scene was laid out for. */
+let laidOutFor = { w: 0, h: 0 };
+/** Marks on the cards, kept apart from the elements: a card may be built long after it was marked. */
+interface Marks {
+  state?: FileState;
+  now?: boolean;
+  impact?: 'source' | 'hit';
+  badge?: string;
+}
+let marks = new Map<string, Marks>();
+/** The lit path, and the card it was asked for ('' for an impact). */
+let litPath: { path: Set<string>; context: Set<string>; id: string } | null = null;
 /** Filled per graph and per scene: these are looked up thousands of times in one drawing. */
 let nodesById = new Map<string, FlowNode>();
 let cardsByNode = new Map<string, Card>();
@@ -130,7 +148,7 @@ const agent = createAgent({
   scene: () => scene,
   nodeOf: (id) => nodeOf(id),
   cardOf: (id) => cardOf(id),
-  cardEl: (id) => cardEls.get(id),
+  cardEl: (id) => big.element(id),
   camera: () => camera,
   setCamera: (c) => { camera = c; move(); },
   live: () => { pause(); replayAt = null; drawActivity(); },
@@ -138,6 +156,21 @@ const agent = createAgent({
   saveFollow: (follow) => vscode.setState({ ...vscode.getState(), follow }),
 });
 view.append(...agent.layers);
+const big = createBigMap({
+  view, cardEls, boxEls, buildCard, buildBox,
+  afterCards: () => world.querySelector(':scope > h2')!,
+  afterBoxes: () => big.layer,
+  camera: () => camera,
+  look: (id) => ({ ...marks.get(id), lit: isLitCard(id) }),
+  dimmed: () => !!litPath,
+  isLit,
+  drawLit,
+  pinned,
+  simple,
+  titles: () => inv,
+  curves: () => curves(scene!),
+  mainCurves: () => mainLines(scene!) ?? [],
+});
 const nodeOf = (id: string) => nodesById.get(id);
 /** The card a node is drawn on: its own, or the box it is folded into. */
 const cardOf = (id: string) => cardsByNode.get(id);
@@ -145,8 +178,18 @@ const fileName = (key: string) => key.split('/').pop()!;
 
 // ---------- drawing ----------
 
+let renderTimer: number | undefined;
+/** Laying out thousands of cards takes a moment. Say so first, or the click seems to do nothing. */
+function renderSoon(): void {
+  if (!graph || !showAll || focus || graph.nodes.length <= BIG_ABOVE) return render(true);
+  clearTimeout(renderTimer);
+  fill(status, 'Drawing everything…');
+  requestAnimationFrame(() => (renderTimer = window.setTimeout(() => render(true))));
+}
+
 function render(refit: boolean): void {
   if (!graph) return;
+  clearTimeout(renderTimer);
   drawNothing();
   nodesById = new Map(graph.nodes.map((n) => [n.id, n]));
   if (focus) {
@@ -159,38 +202,50 @@ function render(refit: boolean): void {
   const fold = !showAll && shown.nodes.length > FOLD_ABOVE;
   // Between whole boxes, screen links say little and cover everything.
   if (!showNav || fold) shown = { ...shown, edges: shown.edges.filter((e) => e.kind !== 'nav') };
-  scene = layout(shown, { fold, merge: !focus, keepEmpty: !focus, view: { w: view.clientWidth, h: view.clientHeight } });
+  laidOutFor = { w: view.clientWidth, h: view.clientHeight };
+  scene = layout(shown, { fold, merge: !focus, keepEmpty: !focus, view: laidOutFor });
+  const before = cardsById;
+  cardsById = new Map(scene.cards.map((c) => [c.id, c]));
+  const isLarge = !fold && isBig(scene.cards.length, scene.links.length);
 
   cardsByNode = new Map(scene.cards.flatMap((c) => [c.id, ...(c.members ?? []).map((n) => n.id)].map((id) => [id, c] as const)));
 
-  world.replaceChildren(lines, litLines);
+  // The same big map after an edit: cards that did not change stay, so nothing blinks while Claude works.
+  const same = big.on && isLarge && !refit;
+  big.close(same);
+  const kept: HTMLElement[] = [];
+  const focused = document.activeElement;
+  // In the order of the new map, for the Tab key.
+  if (same) for (const c of scene.cards) {
+    const el = cardEls.get(c.id);
+    if (!el || !sameNode(before.get(c.id)!.node!, c.node!)) cardEls.delete(c.id);
+    else {
+      place(el, c);
+      kept.push(el);
+    }
+  }
+  for (const id of cardEls.keys()) if (!same || !cardsById.has(id)) cardEls.delete(id);
+  boxEls.clear();
+  world.replaceChildren(...(isLarge ? [big.layer] : []), lines, litLines, ...kept);
+  const first = world.firstChild;
   for (const el of [lines, litLines]) {
     el.setAttribute('width', String(scene.w));
     el.setAttribute('height', String(scene.h + 60));
   }
-  cardEls.clear();
 
   for (const b of scene.bands) {
     const el = h('section', { class: `band ${b.lane}` });
     if (b.empty) el.append(emptyHint(b.lane));
     place(el, b);
-    world.insertBefore(el, lines);
+    world.insertBefore(el, first);
   }
-  if (!fold) {
-    for (const b of scene.boxes) {
-      const el = h('div', { class: `box ${b.lane}${b.members.every((n) => n.kind === 'missing') ? ' missing' : ''}` },
-        h('button', { class: 'boxhead', title: `Show only ${b.title}`, onclick: () => setFocus({ seeds: b.members.map((n) => n.id), title: b.title }) }, b.title, h('small', {}, String(b.members.length))));
-      place(el, b);
-      world.insertBefore(el, lines);
+  if (!fold && !isLarge) for (const b of scene.boxes) world.insertBefore(buildBox(b), lines);
+  if (!isLarge) {
+    for (const c of scene.cards) {
+      const el = buildCard(c);
+      cardEls.set(c.id, el);
+      world.append(el);
     }
-  }
-  for (const c of scene.cards) {
-    const el = c.node ? nodeCard(c.node) : foldedCard(c);
-    place(el, c);
-    el.addEventListener('mouseenter', () => hover(c.id));
-    el.addEventListener('mouseleave', () => hover(null));
-    cardEls.set(c.id, el);
-    world.append(el);
   }
   for (const b of scene.bands) {
     // After the lines, so that no line crosses the name.
@@ -199,15 +254,58 @@ function render(refit: boolean): void {
     world.append(name);
   }
   sizeTitles();
-  drawLines();
+  drawLines(isLarge);
   if (impactFor) impact = computeImpact();
+  litPath = null; // of the map before; found again below
   drawActivity();
-  if (selected && !cardEls.has(selected)) selected = null;
+  if (selected && !cardsById.has(selected)) selected = null;
   highlight(selected);
   drawDetails();
   drawBar(fold);
   if (refit) fit();
+  if (isLarge) big.open(scene);
+  if (kept.includes(focused as HTMLElement)) (focused as HTMLElement).focus({ preventScroll: true });
   agent.rendered();
+}
+
+function buildBox(b: Box): HTMLElement {
+  const el = h('div', { class: `box ${b.lane}${b.members.every((n) => n.kind === 'missing') ? ' missing' : ''}` },
+    h('button', { class: 'boxhead', title: `Show only ${b.title}`, style: `--inv:${inv}`, onclick: () => setFocus({ seeds: b.members.map((n) => n.id), title: b.title }) }, b.title, h('small', {}, String(b.members.length))));
+  place(el, b);
+  return el;
+}
+
+function buildCard(c: Card): HTMLElement {
+  const el = c.node ? nodeCard(c.node) : foldedCard(c);
+  place(el, c);
+  el.addEventListener('mouseenter', (e) => {
+    // The map slid under a resting pointer: nobody pointed at this card.
+    if (e.clientX !== slid?.x || e.clientY !== slid.y) hover(c.id);
+  });
+  el.addEventListener('mouseleave', () => hover(null));
+  dress(el, c.id);
+  return el;
+}
+
+/** Everything a card shows besides its content. */
+function dress(el: HTMLElement, id: string): void {
+  const m = marks.get(id);
+  set(el, 'state', m?.state);
+  set(el, 'impact', m?.impact);
+  set(el, 'badge', m?.badge);
+  el.classList.toggle('now', !!m?.now);
+  el.classList.toggle('lit', isLitCard(id));
+  el.classList.toggle('selected', id === selected);
+}
+
+/** Cards that must be there at any zoom: the ones being looked at or worked on. */
+function pinned(): string[] {
+  const out = selected ? [selected] : [];
+  for (const [id, m] of marks) {
+    if (m.now || m.impact === 'source') out.unshift(id);
+    else if (out.length < 40) out.push(id);
+  }
+  return out;
 }
 
 function exactly(g: FlowGraph, ids: string[]): FlowGraph {
@@ -283,18 +381,18 @@ function drawNothing(): void {
   if (unread && unread.files > fileCount) {
     return fill(nothing,
       h('h3', {}, `Agent Map cannot read ${unread.language} yet`),
-      h('p', {}, 'It reads JavaScript, TypeScript, Dart, Python, Go, Java, Kotlin, Swift, PHP and SQL. If a part of your app is written in one of these, add its folder. The chat below works with any project.'),
+      h('p', {}, 'It reads JavaScript, TypeScript, Dart, Python, Go, Java, Kotlin, Swift, PHP and SQL. If a part of your app is written in one of these, add its folder. The chat works with any project.'),
       add, report);
   }
   if (!fileCount) {
     return fill(nothing,
       h('h3', {}, 'No code here yet'),
-      h('p', {}, 'Starting something new? Describe it in the box below, and the map fills up as Claude builds it. Is the code in another folder? Add it.'),
+      h('p', {}, 'Starting something new? Describe it in the chat, and the map fills up as Claude builds it. Is the code in another folder? Add it.'),
       add);
   }
   fill(nothing,
     h('h3', {}, 'No screens, routes or tables found'),
-    h('p', {}, `Agent Map read ${fileCount.toLocaleString()} ${fileCount === 1 ? 'file' : 'files'}. For a library, a command line tool or a script that is normal: there is nothing to draw. The chat below still works.`),
+    h('p', {}, `Agent Map read ${fileCount.toLocaleString()} ${fileCount === 1 ? 'file' : 'files'}. For a library, a command line tool or a script that is normal: there is nothing to draw. The chat still works.`),
     h('p', {}, 'If this is an app, its other part may be in another folder, or it uses a framework Agent Map does not know yet.'),
     add, report);
 }
@@ -309,37 +407,47 @@ function emptyHint(lane: Lane): HTMLElement {
   return h('p', { class: 'empty' }, 'No tables or collections found in this code.');
 }
 
-function drawLines(): void {
+function linePath(curve: Curve, level: Level): SVGElement {
+  const { kind, ai, width } = lineStyle(curve, level);
+  const path = svg('path', { d: curve.d, class: `line ${level} ${kind}${ai ? ' ai' : ''}`, 'stroke-width': width });
+  const marker = `url(#${level}-${ai ? 'ai' : kind})`;
+  if (curve.startArrow) path.setAttribute('marker-start', marker);
+  if (curve.endArrow) path.setAttribute('marker-end', marker);
+  return path;
+}
+
+function drawLines(isLarge: boolean): void {
   mainGroup.replaceChildren();
   detailGroup.replaceChildren();
   litLines.replaceChildren();
+  litPaths.clear();
+  // The arrowheads are needed on a big map too, for the lit lines.
   lines.replaceChildren(defs(), mainGroup, detailGroup);
-  const add = (curve: Curve, level: string) => {
-    const { link } = curve;
-    const lane = link.kind === 'nav' ? 'nav' : link.to.startsWith('db') ? 'data' : 'call';
-    const width = level === 'main' ? Math.min(4.5, 2 + Math.log2(link.count) * 0.4) : Math.min(4, 1.3 + Math.log2(link.count) * 0.5);
-    const path = svg('path', { d: curve.d, class: `line ${level} ${lane}${link.ai ? ' ai' : ''}`, 'stroke-width': width });
-    const marker = `url(#${level}-${link.ai ? 'ai' : lane})`;
-    if (curve.startArrow) path.setAttribute('marker-start', marker);
-    if (curve.endArrow) path.setAttribute('marker-end', marker);
-    (level === 'main' ? mainGroup : detailGroup).append(path);
-    return { curve, path };
-  };
-  const main = mainLines(scene!);
-  hasMain = !!main;
-  main?.forEach((c) => add(c, 'main'));
-  drawn = curves(scene!).map((c) => add(c, 'detail'));
+  drawn = [];
+  if (isLarge) hasMain = true;
+  else {
+    const main = mainLines(scene!);
+    hasMain = !!main;
+    main?.forEach((c) => mainGroup.append(linePath(c, 'main')));
+    drawn = curves(scene!).map((curve) => ({ curve, path: linePath(curve, 'detail') }));
+    detailGroup.append(...drawn.map((d) => d.path));
+  }
   lineDetail();
+}
+
+/** Only the main lines at this zoom? */
+function simple(): boolean {
+  return hasMain && !allLines && camera.z < Math.min(1.6, fitZoom * 1.4);
 }
 
 /** Zoomed out: main lines. Zoomed in: every line. Hovering a card shows its own lines at any zoom. */
 function lineDetail(): void {
-  const simple = hasMain && !allLines && camera.z < Math.min(1.6, fitZoom * 1.4);
-  view.classList.toggle('simple', simple);
+  const few = simple();
+  view.classList.toggle('simple', few);
   linesBtn.hidden = !hasMain;
   linesBtn.classList.toggle('on', allLines);
   linesBtn.setAttribute('aria-pressed', String(allLines));
-  linesBtn.title = simple ? 'Only the main lines are drawn. Zoom in, hover a card, or click here for all of them.' : 'Draw every line at any zoom';
+  linesBtn.title = few ? 'Only the main lines are drawn. Zoom in, hover a card, or click here for all of them.' : 'Draw every line at any zoom';
   // Box titles keep a readable size when the map is small.
   // In steps, and only on the few titles: set higher up, it would restyle every card on every zoom step.
   const next = Math.round(Math.max(1, Math.min(2, 0.8 / camera.z)) * 10) / 10;
@@ -374,21 +482,47 @@ function hover(id: string | null): void {
 /** Light up the whole path through one card, from table to screen, and dim the rest. */
 function highlight(id: string | null): void {
   const on = id && shown ? lit(id) : impact ? impactLit(impact) : null;
-  if (!id) id = '';
+  litPath = on && { ...on, id: id ?? '' };
   clearTimeout(hoverTimer);
   view.classList.toggle('dimmed', !!on);
   for (const [cid, el] of cardEls) {
-    el.classList.toggle('lit', !!on && (on.path.has(cid) || on.context.has(cid)));
+    el.classList.toggle('lit', isLitCard(cid));
     el.classList.toggle('selected', cid === selected);
   }
+  if (big.on) return big.changed();
   for (const { curve, path } of drawn) {
-    const { from, to, kind, op } = curve.link;
-    const is = !!on && (kind === 'nav' ? from === id || to === id : on.path.has(from) && on.path.has(to));
+    const is = isLit(curve);
     if (!is && path.parentNode === detailGroup) continue;
     path.classList.toggle('lit', is);
-    // Dashes travel in the direction the data moves.
-    path.classList.toggle('up', is && (kind === 'nav' ? curve.startArrow : op === 'write'));
+    path.classList.toggle('up', is && goesUp(curve));
     (is ? litLines : detailGroup).append(path);
+  }
+}
+
+const isLitCard = (id: string) => !!litPath && (litPath.path.has(id) || litPath.context.has(id));
+function isLit({ link: { from, to, kind } }: Curve): boolean {
+  if (!litPath) return false;
+  return kind === 'nav' ? from === litPath.id || to === litPath.id : litPath.path.has(from) && litPath.path.has(to);
+}
+/** Dashes travel in the direction the data moves. */
+const goesUp = (curve: Curve) => (curve.link.kind === 'nav' ? curve.startArrow : curve.link.op === 'write');
+
+const litPaths = new Map<Curve, SVGElement>();
+/** Big maps: only the lit lines in view are elements. The ones that stay keep moving. */
+function drawLit(list: Curve[]): void {
+  const now = new Set(list);
+  for (const [curve, path] of litPaths) {
+    if (now.has(curve)) continue;
+    path.remove();
+    litPaths.delete(curve);
+  }
+  for (const curve of list) {
+    if (litPaths.has(curve)) continue;
+    const path = linePath(curve, 'detail');
+    path.classList.add('lit');
+    path.classList.toggle('up', goesUp(curve));
+    litPaths.set(curve, path);
+    litLines.append(path);
   }
 }
 
@@ -497,27 +631,35 @@ function drawActivity(): void {
     }
   }
   const now = new Set(current ? nodesTouched(graph!, current) : []);
+  const old = marks;
+  marks = new Map();
+  // For a file, the nodes running its code are affected; only a clicked node is itself the thing to change.
+  const byNode = impactFor?.kind === 'node';
   for (const c of scene?.cards ?? []) {
-    const el = cardEls.get(c.id)!;
     const ids = c.members ? c.members.map((n) => n.id) : [c.id];
-    const states = ids.map((id) => state.get(id)).filter((s): s is FileState => !!s);
-    states.sort((a, b) => STATE_RANK[b] - STATE_RANK[a]);
-    set(el, 'state', states[0]);
-    el.classList.toggle('now', ids.some((id) => now.has(id)));
-
-    // For a file, the nodes running its code are affected; only a clicked node is itself the thing to change.
-    const byNode = impactFor?.kind === 'node';
+    let top: FileState | undefined;
+    for (const id of ids) {
+      const s = state.get(id);
+      if (s && (!top || STATE_RANK[s] > STATE_RANK[top])) top = s;
+    }
     const hit = impact ? ids.filter((id) => impact!.via.has(id) || (!byNode && impact!.source.has(id))).length : 0;
     const source = !!impact && byNode && ids.some((id) => impact!.source.has(id));
-    set(el, 'impact', source ? 'source' : hit ? 'hit' : undefined);
-    set(el, 'badge', source ? 'change here' : hit ? (c.members ? `${hit} of ${ids.length} may be affected` : 'may be affected') : states[0]);
+    const isNow = ids.some((id) => now.has(id));
+    if (!top && !hit && !source && !isNow) continue;
+    marks.set(c.id, {
+      state: top, now: isNow, impact: source ? 'source' : hit ? 'hit' : undefined,
+      badge: source ? 'change here' : hit ? (c.members ? `${hit} of ${ids.length} may be affected` : 'may be affected') : top,
+    });
   }
+  for (const [id, el] of cardEls) if (marks.has(id) || old.has(id)) dress(el, id);
+  big.changed();
   if (replayAt === null) agent.endReplay();
   else agent.replay(at, steps[at - 1] ? asStep(steps[at - 1]) : null);
   drawPlayer();
 }
 
 function set(el: HTMLElement, key: string, value: string | undefined): void {
+  if (el.dataset[key] === value) return;
   if (value) el.dataset[key] = value;
   else delete el.dataset[key];
 }
@@ -530,10 +672,9 @@ function drawPlayer(): void {
   const steps = activity.trail;
   player.hidden = !steps.length && activity.recording === undefined;
   if (!steps.length) {
-    // Recording only starts with the next Claude session. Say so, or the user sets it up a second time.
-    if (activity.recording) return fill(player, h('span', {}, 'Recording is on. Start a new Claude Code session in this folder and send a prompt.'));
+    if (activity.recording) return fill(player, h('span', {}, 'Recording is on: what Claude does in this folder shows up here.'));
     return fill(player, h('span', {}, "See Claude's work live on the map."),
-      h('button', { class: 'text', onclick: () => vscode.postMessage({ type: 'installHooks' }) }, 'Turn on recording'));
+      h('button', { class: 'text', onclick: () => vscode.postMessage({ type: 'recordingSetting' }) }, 'Turn on recording'));
   }
   const at = replayAt ?? steps.length;
   const step = steps[at - 1];
@@ -665,7 +806,7 @@ function showOnMap(id: string): void {
   const card = cardOf(id);
   if (!card) return;
   reveal(card.id);
-  cardEls.get(card.id)?.animate([{ outline: '3px solid var(--impact)', outlineOffset: '3px' }, { outline: '3px solid transparent', outlineOffset: '10px' }], { duration: 900 });
+  big.element(card.id)?.animate([{ outline: '3px solid var(--impact)', outlineOffset: '3px' }, { outline: '3px solid transparent', outlineOffset: '10px' }], { duration: 900 });
 }
 
 // ---------- actions ----------
@@ -677,7 +818,7 @@ function select(id: string | null): void {
     impactFor = impact = null;
     drawActivity();
   }
-  if (id && !cardEls.has(id)) {
+  if (id && !cardsById.has(id)) {
     const n = nodeOf(id);
     if (n) return setFocus({ seeds: [id], title: n.label });
   }
@@ -688,7 +829,7 @@ function select(id: string | null): void {
 
 /** The details panel takes room on the right: move the map if it now covers the card. */
 function reveal(id: string): void {
-  const c = scene?.cards.find((x) => x.id === id);
+  const c = cardsById.get(id);
   if (!c) return;
   const pad = 24;
   const at = { l: c.x * camera.z + camera.x, t: c.y * camera.z + camera.y, r: (c.x + c.w) * camera.z + camera.x, b: (c.y + c.h) * camera.z + camera.y };
@@ -702,7 +843,7 @@ function setFocus(next: Focus | null): void {
   focus = next;
   selected = next?.seeds.length === 1 ? next.seeds[0] : null;
   save();
-  render(true);
+  renderSoon();
 }
 
 /** Exactly what the map looked like when it was first opened. */
@@ -725,7 +866,7 @@ function reset(): void {
 function toggleAll(): void {
   showAll = !showAll;
   save();
-  render(true);
+  renderSoon();
 }
 
 // ---------- camera ----------
@@ -740,9 +881,15 @@ function apply(): void {
     frame = 0;
     world.style.transform = `translate(${camera.x}px, ${camera.y}px) scale(${camera.z})`;
     lineDetail();
+    big.sync(moving);
     agent.sync();
   });
 }
+
+/** Where the pointer is, and where it was when the map last moved. */
+let pointer: { x: number; y: number } | null = null;
+let slid: { x: number; y: number } | null = null;
+window.addEventListener('pointermove', (e) => (pointer = { x: e.clientX, y: e.clientY }));
 
 let moving = false;
 let paintedAt = 1;
@@ -752,6 +899,7 @@ let settleTimer: number | undefined;
  * When it rests, the map is painted once more, sharp at the new size.
  */
 function move(): void {
+  slid = pointer;
   const ratio = camera.z / paintedAt;
   // A long zoom: repaint on the way, or it gets blurry (in) or needs too much memory (out).
   if (!moving || ratio > 2 || ratio < 0.5) {
@@ -766,6 +914,7 @@ function move(): void {
   settleTimer = window.setTimeout(() => {
     moving = false;
     world.classList.remove('moving');
+    big.sync(false);
   }, 160);
   apply();
 }
@@ -806,6 +955,24 @@ view.addEventListener('wheel', (e) => {
   move();
 }, { passive: false });
 
+/** Cards that are only painted become real when the pointer gets to them. */
+function pointAt(e: PointerEvent): HTMLElement | undefined {
+  if (!big.on) return undefined;
+  const r = view.getBoundingClientRect();
+  return big.point(e.clientX - r.left, e.clientY - r.top);
+}
+view.addEventListener('pointermove', (e) => {
+  if (!drag && !(e.target as Element).closest('.card, button, #player, #help')) pointAt(e);
+});
+// The Tab key reached a card outside the window, and the browser scrolled to it. Move the map instead.
+view.addEventListener('scroll', () => {
+  if (!view.scrollLeft && !view.scrollTop) return;
+  camera.x -= view.scrollLeft;
+  camera.y -= view.scrollTop;
+  view.scrollTo(0, 0);
+  apply();
+});
+
 let drag: { x: number; y: number; moved: boolean } | null = null;
 view.addEventListener('pointerdown', (e) => {
   if (e.button === 0 && !(e.target as Element).closest('.card, button, #player')) drag = { x: e.clientX, y: e.clientY, moved: false };
@@ -820,8 +987,13 @@ window.addEventListener('pointermove', (e) => {
   drag = { x: e.clientX, y: e.clientY, moved: true };
   move();
 });
-window.addEventListener('pointerup', () => {
-  if (drag && !drag.moved && selected) select(null); // click on empty space
+window.addEventListener('pointerup', (e) => {
+  if (drag && !drag.moved) {
+    // A finger does not hover first, so what is under it may still be only painted.
+    const painted = pointAt(e);
+    if (painted) painted.click();
+    else if (selected) select(null); // click on empty space
+  }
   drag = null;
   view.classList.remove('dragging');
 });
@@ -893,16 +1065,21 @@ window.addEventListener('message', (event: MessageEvent<FlowToWebview>) => {
   switch (msg.type) {
     case 'graph': {
       const first = !graph;
-      const before = graph && JSON.stringify([graph.nodes, graph.edges]);
+      const old = graph;
       graph = msg.graph;
       failed = false;
       aiLinks = msg.aiLinks;
-      // Most edits change no link: then keep the drawing (and the user's hover) as it is.
-      if (before === JSON.stringify([graph.nodes, graph.edges])) {
+      // Most edits change nothing that is drawn: then keep the drawing (and the user's hover) as it is.
+      if (old && sameDrawing(old, graph)) {
+        const moved = !samePlaces(old, graph);
+        nodesById = new Map(graph.nodes.map((n) => [n.id, n]));
         drawNothing(); // its text also counts files
         drawStatus();
-      }
-      else render(first);
+        if (moved) {
+          drawDetails();
+          agent.rendered();
+        }
+      } else render(first);
       break;
     }
     case 'activity': {
@@ -941,25 +1118,37 @@ window.addEventListener('message', (event: MessageEvent<FlowToWebview>) => {
   }
 });
 
-// Only for a new panel size, not when the details panel opens: the map must not jump on a click.
+// A new window size: draw for it. The chat getting wider, narrower or hidden also changes the room of the map,
+// but then only if the map was not moved since: the user may be looking at something, and it must stay where it is.
+// Not when the details panel opens: the map must not jump on a click.
+let room = '';
+let newWindow = false;
 let resizeTimer: number | undefined;
-window.addEventListener('resize', () => {
+const untouched = () => !!fitted && fitted.x === camera.x && fitted.y === camera.y && fitted.z === camera.z;
+function resized(): void {
   clearTimeout(resizeTimer);
-  resizeTimer = window.setTimeout(() => render(true), 120);
+  resizeTimer = window.setTimeout(() => {
+    if (newWindow || untouched()) fitWindow();
+    newWindow = false;
+  }, 120);
+}
+/** Only the proportions of the window matter for the layout, and on a big map only roughly: it never fits anyway. */
+function fitWindow(): void {
+  const [w, hgt] = [view.clientWidth, view.clientHeight];
+  if (scene && w === laidOutFor.w && hgt === laidOutFor.h) return;
+  const change = (w / hgt) / (laidOutFor.w / laidOutFor.h);
+  if (scene && big.on && change > 0.6 && change < 1.6) fit();
+  else render(true);
+}
+window.addEventListener('resize', () => {
+  newWindow = true;
+  resized();
 });
-
-// The chat opening or growing takes height from the map. Fit it again, unless it was moved since:
-// then the user is looking at something, and it must stay where it is.
-let viewHeight = 0;
-let heightTimer: number | undefined;
 new ResizeObserver(() => {
-  const next = view.clientHeight;
-  if (next === viewHeight) return; // the details panel changes only the width
-  viewHeight = next;
-  clearTimeout(heightTimer);
-  heightTimer = window.setTimeout(() => {
-    if (fitted && fitted.x === camera.x && fitted.y === camera.y && fitted.z === camera.z) fit();
-  }, 80);
+  const next = `${view.clientWidth + details.offsetWidth} ${view.clientHeight}`;
+  if (next === room) return;
+  room = next;
+  resized();
 }).observe(view);
 
 status.append('Reading the code…');

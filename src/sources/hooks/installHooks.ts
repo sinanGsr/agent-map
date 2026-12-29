@@ -117,7 +117,7 @@ export async function removeHooks(context: vscode.ExtensionContext): Promise<voi
     );
     if (ok && (await unchangedSince(uri, current.text))) {
       await vscode.workspace.fs.writeFile(uri, Buffer.from(proposed));
-      void vscode.window.showInformationMessage(`Agent Map: recording is off. Its hooks were removed from ${target.file}.`);
+      void vscode.window.showInformationMessage(`Agent Map: its hooks were removed from ${target.file}. Claude's work still shows on the map, unless you uncheck "Agent Map: Record Claude" in the settings.`);
     }
   }
 }

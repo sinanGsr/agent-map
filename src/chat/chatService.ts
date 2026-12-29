@@ -1,4 +1,4 @@
-// The conversation under the map. Agent Map edits nothing: the text goes unchanged to the user's own
+// The conversation next to the map. Agent Map edits nothing: the text goes unchanged to the user's own
 // Claude Code, and what that reports becomes chat entries, cursor steps and steps of the change set.
 // Lives as long as the extension, because the webview is torn down whenever its tab is hidden.
 import { randomUUID } from 'node:crypto';
@@ -10,7 +10,7 @@ import type { FlowService } from '../flowService';
 import { toProjectRelative } from '../model/events';
 import { isExcluded } from '../model/exclude';
 import type { ChatFromWebview, ChatImage, ChatInfo, ChatItem, ChatMode, ChatStatus, ChatToWebview } from '../shared/chat';
-import { findClaude } from '../sources/claudeCli';
+import { claudeIdentity, findClaude } from '../sources/claudeCli';
 import { hooksIn } from '../sources/hooks/installHooks';
 import { EditorLink, realPath } from './editorLink';
 import { loadChat, pastChats } from './history';
@@ -19,15 +19,20 @@ import { Protocol, type ProtocolEvent } from './protocol';
 import { ChatSession } from './session';
 import type { ToolEnv } from './toolFacts';
 
-const CONFIRMED_KEY = 'agentMap.chat.confirmedFolders';
+/** "2": asked again when auto mode became the default, because the first question did not mention it. */
+const CONFIRMED_KEY = 'agentMap.chat.confirmedFolders2';
+const MODE_KEY = 'agentMap.chat.mode';
 const MODEL_KEY = 'agentMap.chat.model';
 const EFFORT_KEY = 'agentMap.chat.effort';
 /** Models and commands of last time, so the menus are filled before Claude Code has started. */
 const INFO_KEY = 'agentMap.chat.info';
 const APPLIED_KEY = 'agentMap.chat.applied';
+/** The Claude Code those two came from. A newer one may have other models. */
+const ASKED_KEY = 'agentMap.chat.askedClaude';
 const MAX_ITEMS = 500;
-/** A word at a time would be a message per word. */
-const STREAM_MS = 50;
+/** A word at a time would be a message per word. Each one carries the whole text so far, so a long text goes
+    out less often: 50 ms at first, 125 ms at 30,000 characters. */
+export const streamPause = (length: number) => Math.min(400, 50 + length / 400);
 /** After Stop, how long Claude Code gets to end the turn itself. */
 const STOP_MS = 3000;
 /** Without a message for this long the process is ended; the next message continues the conversation. */
@@ -36,9 +41,12 @@ const READ_MAX = 1024 * 1024;
 /** One name for the whole conversation: the real session id is not known when the first prompt is sent. */
 const CHANGE_SET_SESSION = 'agent-map-chat';
 
+/** Claude Code's names -> ours. */
+const CLI_MODES: Record<string, ChatMode> = { default: 'ask', acceptEdits: 'acceptEdits', plan: 'plan', auto: 'auto' };
+
 export class ChatService implements vscode.Disposable {
   private items: ChatItem[] = [];
-  private mode: ChatMode = 'settings';
+  private mode: ChatMode;
   private model: string;
   private effort: string;
   private info: ChatInfo | null;
@@ -80,10 +88,12 @@ export class ChatService implements vscode.Disposable {
     private readonly flow: FlowService,
   ) {
     this.protocol = this.newProtocol();
+    this.mode = state.get<ChatMode>(MODE_KEY, 'auto');
     this.model = state.get(MODEL_KEY, '');
     this.effort = state.get(EFFORT_KEY, '');
-    this.info = state.get<ChatInfo | null>(INFO_KEY, null);
-    this.applied = state.get<ChatStatus['applied']>(APPLIED_KEY);
+    const same = state.get(ASKED_KEY) === claudeIdentity();
+    this.info = same ? state.get<ChatInfo | null>(INFO_KEY, null) : null;
+    this.applied = same ? state.get<ChatStatus['applied']>(APPLIED_KEY) : undefined;
     this.editor = new EditorLink(flow, (msg) => this.posted.fire(msg));
   }
 
@@ -184,6 +194,7 @@ export class ChatService implements vscode.Disposable {
   private async ensure(dirs: string[], chat: number): Promise<boolean> {
     if (!this.protocol.busy || !this.session) {
       const hooked = !!(await hooksIn(this.flow.agent.folder.uri));
+      await this.flow.agent.chooseSource(); // the settings file may have been edited by hand: both must see the same
       if (chat !== this.chats) return false; // "New chat" in the meantime
       // Hooks and folders are read when Claude Code starts, so a change of them needs a new process.
       const launch = JSON.stringify([dirs, hooked]);
@@ -218,7 +229,8 @@ export class ChatService implements vscode.Disposable {
         detail:
           `Folders:\n${dirs.map((d) => `• ${d}`).join('\n')}\n\n` +
           'Agent Map starts the Claude Code installed on this computer, with your account, settings and permissions. ' +
-          'It may read and change files and run commands there, and it uses your Claude plan. Agent Map only passes on what you type and shows what Claude does.',
+          'It may read and change files and run commands there, and it uses your Claude plan. Agent Map only passes on what you type and shows what Claude does.' +
+          (this.mode === 'auto' ? '\n\nThe chat is in auto mode: Claude edits files and runs commands without asking you each time, and Claude Code itself checks for risky ones. To approve each step yourself, choose "Ask before edits" under the text box.' : ''),
       },
       'Start Claude Code',
     );
@@ -239,6 +251,7 @@ export class ChatService implements vscode.Disposable {
     this.restartWhenIdle = false;
     this.modeRequest = undefined;
     this.realDirs = dirs.map((dir) => ({ real: realPath(dir), dir }));
+    const claude = claudeIdentity(); // now: it may be updated before the answer comes
     this.session = new ChatSession({
       dirs,
       mode: this.mode,
@@ -257,6 +270,7 @@ export class ChatService implements vscode.Disposable {
       if (!info) return;
       this.info = info;
       void this.state.update(INFO_KEY, info);
+      void this.state.update(ASKED_KEY, claude);
       this.posted.fire({ type: 'chatInfo', info });
     });
     this.askApplied();
@@ -334,6 +348,7 @@ export class ChatService implements vscode.Disposable {
     this.reset();
     this.items = items;
     this.resumeId = id;
+    this.flow.agent.ownSession(id);
     this.posted.fire({ type: 'chat', items, status: this.status() });
   }
 
@@ -345,6 +360,7 @@ export class ChatService implements vscode.Disposable {
   private terminal(): void {
     if (this.protocol.busy) return;
     this.endSession(); // two processes must not write to one conversation
+    if (this.resumeId) this.flow.agent.ownSession(this.resumeId, false);
     const terminal = vscode.window.createTerminal({ name: 'Claude Code', cwd: this.flow.agent.folder.uri });
     terminal.show();
     terminal.sendText(`"${findClaude()}"${this.resumeId ? ` --resume ${this.resumeId}` : ''}`);
@@ -374,6 +390,7 @@ export class ChatService implements vscode.Disposable {
       void this.state.update(EFFORT_KEY, '');
     }
     this.choose(model, 'set_model', { model });
+    if (this.mode === 'auto' && this.info?.models.find((m) => m.value === model)?.auto === false) this.setMode('ask');
   }
 
   private setEffort(effort: string): void {
@@ -394,6 +411,7 @@ export class ChatService implements vscode.Disposable {
   private setMode(mode: ChatMode): void {
     if (mode === this.mode) return;
     this.mode = mode;
+    void this.state.update(MODE_KEY, mode);
     if (this.session) {
       // Back to "my settings": only a new process reads them again. Until then ask, which is the careful choice.
       this.restartWhenIdle ||= mode === 'settings';
@@ -430,6 +448,7 @@ export class ChatService implements vscode.Disposable {
         break;
       case 'session':
         this.resumeId = e.id;
+        this.flow.agent.ownSession(e.id);
         this.confirmedId = true;
         break;
       case 'mode':
@@ -473,10 +492,11 @@ export class ChatService implements vscode.Disposable {
     if (!error) done?.(data);
   }
 
-  /** After a plan was approved, Claude Code leaves plan mode by itself. */
+  /** Claude Code leaves plan mode by itself after a plan was approved, and auto mode where that is not allowed.
+      The button must say what is really on. Not saved: the user did not choose it. */
   private cliMode(cli: string): void {
-    if (this.mode !== 'plan' || cli === 'plan' || this.modeRequest) return;
-    this.mode = cli === 'acceptEdits' ? 'acceptEdits' : cli === 'default' ? 'ask' : 'settings';
+    if ((this.mode !== 'plan' && this.mode !== 'auto') || cli === this.mode || this.modeRequest) return;
+    this.mode = CLI_MODES[cli] ?? 'settings';
   }
 
   /** Cards, trail and replay read the change sets. With hooks installed, those already get everything. */
@@ -517,7 +537,7 @@ export class ChatService implements vscode.Disposable {
 
     if (this.delayed && this.delayed.id !== item.id) this.flushDelayed();
     this.delayed = item;
-    if (item.kind === 'assistant' && item.streaming) this.streamTimer ??= setTimeout(() => this.flushDelayed(), STREAM_MS);
+    if (item.kind === 'assistant' && item.streaming) this.streamTimer ??= setTimeout(() => this.flushDelayed(), streamPause(item.text.length));
     else this.flushDelayed();
   }
 
