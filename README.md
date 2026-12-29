@@ -24,12 +24,14 @@ It runs on your computer: no account, no server, no telemetry.
 2. Search for **Agent Map** by **codeDemolish** and click **Install**. Or open it in the [Marketplace](https://marketplace.visualstudio.com/items?itemName=codeDemolish.agent-map).
 
 **Cursor**
-1. Download the `.vsix` file from the [latest release](https://github.com/sinanGsr/agent-map/releases/latest).
-2. Press **Cmd+Shift+P** (Windows and Linux: **Ctrl+Shift+P**), type `Install from VSIX` and press Enter.
+1. Click **Extensions**, or press **Cmd+Shift+X** (Windows and Linux: **Ctrl+Shift+X**).
+2. Search for **Agent Map** by **codeDemolish** and click **Install**.
+
+**Not in the search results?** Install it from a file:
+1. Open Agent Map on [Open VSX](https://open-vsx.org/extension/codeDemolish/agent-map) and click **Download**.
+2. In the editor, press **Cmd+Shift+P** (Windows and Linux: **Ctrl+Shift+P**), type `Install from VSIX` and press Enter.
 3. Pick the file you downloaded.
 4. Press **Cmd+Shift+P** again and run **Developer: Reload Window**.
-
-To update with a `.vsix`, do the same with the newer file.
 
 ## First steps
 1. Open your project folder: **File > Open Folder…**
