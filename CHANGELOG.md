@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.0.9
+- **Keep or discard what Claude changed:** after a chat, a list above the text box shows the changed files, each with a cross to discard and a tick to keep, and both for all of them at once. Discarding puts the file back exactly as it was and offers **Undo**; if you changed the file yourself since, you are asked first
+- **See the change in code:** click a file in that list, or the changed card in the close-up, and the change is shown in the place of the map, with old and new lines, folded unchanged parts and colored code. Esc brings the map back
+- **Close-up while Claude works:** when Claude changes code, the map zooms in on just that: the screen being changed, with the routes and tables it is connected to. When Claude moves on to the backend, that route appears above it with the changed code, then the table with its new columns. When the work is done, your map comes back as you left it. "Show whole map" (or Esc) brings it back earlier, and with "Follow AI agent" off it never leaves
+- A new route is no longer mistaken for the route next to it, and a migration now points at the table it changes
+- After an edit, the cursor always shows how many lines were changed
+
+## 0.0.8
 - The chat is now a panel at the right of the map. Drag its edge to resize it, or hide it to give the map all the room
 - The map opens over the whole editor area instead of in a narrow column next to your other tabs
 - The chat uses the newest Claude Code on your computer: the one in your terminal or the one inside Claude's own editor extension. Before, an old one in the terminal could hide new models such as Opus 5.6
@@ -9,6 +16,7 @@
 - The chat starts in auto mode, so Claude no longer asks before every command. You are told once before it starts, and can choose another mode, which is now remembered
 - Big projects no longer freeze: **Show everything** draws only what is on the screen, and zooming and moving stay smooth, also on slow laptops
 - Flutter projects that export everything through one file no longer hang while reading, and no longer get an arrow from every screen to every route
+- Routes are found whatever the router is called, for example `const r = express.Router()`
 - After an edit only the changed files are read again, and the map uses much less memory
 - Long answers, long chats and large changes no longer slow down the map. **Allow** can be clicked once the whole change is shown
 - The model button and menu show the version, for example "Opus 5.6"

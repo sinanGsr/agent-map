@@ -1,6 +1,6 @@
 // The chat next to the map and the "AI agent" cursor: types shared by the extension and the webview.
-// Agent Map edits nothing itself. The user's own Claude Code does the work; these messages only carry
-// what the user typed to it, and what it reports back. Keep this file free of imports.
+// The user's own Claude Code does the work; these messages only carry what the user typed to it, and what it
+// reports back. Agent Map itself writes a file in one case: the user discards a change. Keep this file free of imports.
 
 /**
  * 'settings': no flag is passed, so the user's own Claude Code settings decide.
@@ -92,6 +92,32 @@ export type ChatItem =
     }
   | { id: string; kind: 'notice'; level: 'info' | 'error'; text: string };
 
+/** A file Claude changed in this chat, until the user keeps or discards the change. */
+export interface ChangedFile {
+  /** Only means something to the extension: the webview never names a path to write to. */
+  id: string;
+  /** Short path for display: "server/routes/users.js". */
+  name: string;
+  /** File key, when the file belongs to the map. */
+  file?: string;
+  state: 'edited' | 'created';
+  /** Lines, compared with the file before Claude touched it. */
+  added: number;
+  removed: number;
+  /** Why it cannot be discarded, in words for the user. Missing: it can. */
+  stuck?: string;
+}
+/** The whole text of a changed file, before and after. */
+export interface ChangeText {
+  id: string;
+  /** null: the file did not exist. */
+  before: string | null;
+  /** As it is on the disk now. null: it is gone. */
+  after: string | null;
+  /** Shown instead of the texts, e.g. "Too large to show." */
+  note?: string;
+}
+
 export interface ChatStatus {
   /** Claude is working on a message. */
   busy: boolean;
@@ -143,9 +169,18 @@ export type ChatToWebview =
   | { type: 'chatEditor'; name: string; text: string }
   /** Put this into the text box. */
   | { type: 'chatInsert'; text: string }
-  | { type: 'chatImage'; image: ChatImage };
+  | { type: 'chatImage'; image: ChatImage }
+  /** All files that wait for keep or discard, oldest first. Sent whenever the list changes. */
+  | { type: 'chatChanges'; files: ChangedFile[] }
+  /** Answer to `chatChangeShow`, and again when a file on show changes. */
+  | { type: 'chatChangeText'; text: ChangeText };
 
 export type ChatFromWebview =
+  /** The review of this file is open: send its text. null: it was closed. */
+  | { type: 'chatChangeShow'; id: string | null }
+  | { type: 'chatChangeKeep'; ids: string[] }
+  /** Put the files back as they were before Claude touched them. */
+  | { type: 'chatChangeDiscard'; ids: string[] }
   | { type: 'chatSend'; text: string; images?: ChatImage[] }
   | { type: 'chatStop' }
   | { type: 'chatNew' }

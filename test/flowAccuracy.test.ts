@@ -171,3 +171,29 @@ describe('a barrel file that exports the whole app', () => {
     expect(calls).toEqual(Array.from({ length: N }, (_, i) => `p${i}_page.dart ${i === 2 ? 'repo' : `s${i}`}`).sort());
   });
 });
+
+describe('routers with a short name', () => {
+  const paths = (code: string) => extract(code, 'js').routes.map((r) => `${r.method} ${r.path}`);
+  it('are found by the line that makes them', () => {
+    for (const made of [
+      "const express = require('express');\nconst r = express.Router();",
+      "const r = require('express').Router();",
+      "const r = require('express')();",
+      "import { Router } from 'express';\nconst r: Router = Router({ mergeParams: true });",
+      "import express, { type Router } from 'express';\nexport const r: express.Router = express.Router();",
+      "import { Hono } from 'hono';\nconst r = new Hono<{ Bindings: Env }>();",
+      "import Fastify from 'fastify';\nconst r = Fastify({ logger: true });",
+      "const Router = require('@koa/router');\nlet r = new Router();",
+    ]) expect(paths(`${made}\nr.get('/boats', list);\nr.post('/boats', add);`), made).toEqual(['GET /boats', 'POST /boats']);
+  });
+  it('do not turn other objects of the file into routers', () => {
+    expect(paths(`${EXPRESS}const r = express.Router();\nconst c = new Cache();\nconst files = express.static('x');\naxios.get('/a', {});\nc.get('/b', x);\nfiles.get('/c', x);\nR.get('/d', x);\nr.get('/e', x);`)).toEqual(['GET /e']);
+  });
+  it('get the prefix they are mounted under, and their table', () => {
+    expect(arrows({
+      'server/index.js': `${EXPRESS}app.use('/api/boats', require('./boats'));`,
+      'server/boats.js': "const r = require('express').Router();\nr.get('/', async (req, res) => res.json(await pool.query('SELECT * FROM boats')));\nmodule.exports = r;",
+      'schema.sql': 'CREATE TABLE boats (id int);',
+    })).toEqual(['GET /api/boats -read-> boats']);
+  });
+});

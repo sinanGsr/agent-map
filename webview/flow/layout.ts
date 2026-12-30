@@ -10,6 +10,7 @@ export interface Rect {
   w: number;
   h: number;
 }
+type Size = Pick<Rect, 'w' | 'h'>;
 export interface Card extends Rect {
   id: string;
   lane: Lane;
@@ -25,6 +26,8 @@ export interface Box extends Rect {
   members: FlowNode[];
   /** Row of the scene the box stands in. */
   row: number;
+  /** Some of its cards got a size of their own (`LayoutOptions.size`). */
+  uneven?: boolean;
 }
 export interface Band extends Rect {
   lane: Lane;
@@ -54,7 +57,7 @@ export const LANES: Lane[] = ['db', 'be', 'fe'];
 export const FOLD_ABOVE = 70;
 
 /** A phone or browser window with a caption above it, a table with some of its columns, a route as one line. */
-export function cardSize(n: FlowNode): { w: number; h: number } {
+export function cardSize(n: FlowNode): Size {
   if (n.lane === 'be') return { w: 250, h: 30 };
   if (n.lane === 'db') return { w: 158, h: n.columns?.length ? 54 + 15 * Math.min(n.columns.length, SHOWN_COLUMNS + 1) : 62 };
   return n.device === 'phone' ? { w: 126, h: 248 } : { w: 214, h: 178 };
@@ -130,6 +133,8 @@ export interface LayoutOptions {
   keepEmpty: boolean;
   /** Size of the visible area. The width of the scene is chosen to fill it best. */
   view?: { w: number; h: number };
+  /** Cards with a size of their own, e.g. bigger because there is more to say. undefined: the usual size. */
+  size?: (n: FlowNode) => Size | undefined;
 }
 
 /** Try a few widths and keep the one that can be shown largest. */
@@ -175,6 +180,7 @@ interface Parts {
   main: Link[] | null;
   /** Links between whole boxes, only the ones the overview draws when it is simplified. */
   pulls: { from: string; to: string; weight: number }[];
+  size: (n: FlowNode) => Size;
 }
 
 /** Everything that does not depend on the width. */
@@ -182,23 +188,31 @@ function prepare(graph: FlowGraph, opts: LayoutOptions): Parts {
   const tables = graph.nodes.filter((n) => n.lane === 'db').length;
   const boxes: Box[] = [];
   const boxOf = new Map<string, string>();
+  // Asked once per card: the caller may have to compare texts to know.
+  const own = new Map<FlowNode, Size>();
+  if (opts.size && !opts.fold) {
+    for (const n of graph.nodes) {
+      const s = opts.size(n);
+      if (s) own.set(n, s);
+    }
+  }
+  const sizeOf = (n: FlowNode) => own.get(n) ?? cardSize(n);
   for (const { id, title, members } of groupNodes(graph.nodes, opts.fold && !!opts.merge, !opts.fold && tables <= ONE_BOX_TABLES).values()) {
     const { lane } = members[0];
-    let size: { w: number; h: number } = FOLDED[lane];
+    const uneven = members.some((n) => own.has(n));
+    let size: Size = FOLDED[lane];
     if (!opts.fold) {
-      const s = cell(members);
-      const cols = columns(lane, members.length, s);
-      const lines = Math.ceil(members.length / cols);
-      size = { w: cols * s.w + (cols - 1) * GAP[lane] + 2 * PAD, h: lines * s.h + (lines - 1) * LINE_GAP[lane] + HEAD + PAD };
+      const { ws, hs } = grid({ lane, members, uneven }, sizeOf);
+      size = { w: sum(ws) + (ws.length - 1) * GAP[lane] + 2 * PAD, h: sum(hs) + (hs.length - 1) * LINE_GAP[lane] + HEAD + PAD };
     }
-    boxes.push({ id, lane, title, members, x: 0, y: 0, row: 0, ...size });
+    boxes.push({ id, lane, title, members, x: 0, y: 0, row: 0, ...size, ...(uneven && { uneven }) });
     for (const n of members) boxOf.set(n.id, id);
   }
   const links = foldLinks(graph.edges, (id) => (opts.fold ? boxOf.get(id) : boxOf.has(id) ? id : undefined));
   const between = boxLinks(links, boxOf);
   const main = links.length > FEW_LINES ? strongest(between) : null;
   const pulls = (main ?? between).map((l) => ({ from: l.from, to: l.to, weight: 1 + Math.log2(l.count) }));
-  return { boxes, links, main, pulls, gap: opts.fold ? FOLD_GAP : BOX_GAP };
+  return { boxes, links, main, pulls, size: sizeOf, gap: opts.fold ? FOLD_GAP : BOX_GAP };
 }
 
 function draft(parts: Parts, opts: LayoutOptions, view: { w: number; h: number }, spread: number): Draft {
@@ -219,11 +233,11 @@ function draft(parts: Parts, opts: LayoutOptions, view: { w: number; h: number }
 const zoomOf = (scene: Scene, view: { w: number; h: number }) => Math.min(view.w / scene.w, view.h / scene.h);
 
 /** Cards, and channels with exactly the room their lines need. */
-function finish(draft: Draft, { links, main: mainOnes }: Parts, opts: LayoutOptions, view: { w: number; h: number }): void {
+function finish(draft: Draft, { links, main: mainOnes, size }: Parts, opts: LayoutOptions, view: { w: number; h: number }): void {
   if (draft.finished) return;
   const { scene, lineup } = draft;
   const { boxes } = scene;
-  const cards = makeCards(scene);
+  const cards = makeCards(scene, size);
   scene.cards = [...cards.values()];
   // The lines need no y to find their way, so: ask how many run in each channel, then make room for them.
   placeCards(boxes, cards, opts.fold);
@@ -241,7 +255,7 @@ function finish(draft: Draft, { links, main: mainOnes }: Parts, opts: LayoutOpti
 const MANY_LINES = 4000;
 
 /** Cards without a place yet; the boxes get their members in the order they will be drawn. */
-function makeCards({ boxes, links, fold }: Scene): Map<string, Card> {
+function makeCards({ boxes, links, fold }: Scene, size: Parts['size']): Map<string, Card> {
   const cards = new Map<string, Card>();
   if (fold) {
     for (const b of boxes) cards.set(b.id, { id: b.id, lane: b.lane, members: b.members, title: b.title, x: b.x, y: 0, w: b.w, h: b.h });
@@ -265,19 +279,60 @@ function makeCards({ boxes, links, fold }: Scene): Map<string, Card> {
   };
   for (const b of boxes) {
     const sorted = b.members.map((n) => [want(n), n] as const).sort((m, n) => m[0] - n[0]).map((m) => m[1]);
-    const cols = columns(b.lane, sorted.length, cell(sorted));
+    const cols = columns(b.lane, sorted.length, cell(sorted, size));
     let next = 0;
     for (let c = 0; c < cols; c++) for (let i = c; i < sorted.length; i += cols) b.members[i] = sorted[next++];
-    for (const node of b.members) cards.set(node.id, { id: node.id, lane: b.lane, node, title: node.label, x: 0, y: 0, ...cardSize(node) });
+    for (const node of b.members) cards.set(node.id, { id: node.id, lane: b.lane, node, title: node.label, x: 0, y: 0, ...size(node) });
   }
   return cards;
 }
 
-/** Cards of a box sit in a grid of equal cells, as big as its biggest card. */
-function cell(members: FlowNode[]): { w: number; h: number } {
+const sum = (list: number[]) => list.reduce((a, b) => a + b, 0);
+
+/** Widths of the columns and heights of the lines of a box. */
+interface Grid {
+  ws: number[];
+  hs: number[];
+}
+
+/**
+ * Cards of a box sit in a grid of equal cells, as big as its biggest card. Not in an uneven box: next to one
+ * card three times as high as the others, equal cells would be mostly air. There the biggest cards count, as
+ * if each were in a line and a column of its own. That fits in whatever order the cards get later on, and
+ * exactly when there is only one line or column.
+ */
+function grid({ lane, members, uneven }: Pick<Box, 'lane' | 'members' | 'uneven'>, size: (n: FlowNode) => Size): Grid {
+  const s = cell(members, size);
+  const cols = columns(lane, members.length, s);
+  const lines = Math.ceil(members.length / cols);
+  if (!uneven) return { ws: new Array(cols).fill(s.w), hs: new Array(lines).fill(s.h) };
+  const biggest = (list: number[], count: number) => list.sort((a, b) => b - a).slice(0, count);
+  return { ws: biggest(members.map((n) => size(n).w), cols), hs: biggest(members.map((n) => size(n).h), lines) };
+}
+
+/** Where columns and lines begin, counted from the first card, once the cards have their order. */
+function gridPlaces(b: Box, size: (n: FlowNode) => Size): Grid & { xs: number[]; ys: number[] } {
+  const { ws, hs } = grid(b, size);
+  if (b.uneven) {
+    ws.fill(0);
+    hs.fill(0);
+    b.members.forEach((n, i) => {
+      const [s, col, line] = [size(n), i % ws.length, Math.floor(i / ws.length)];
+      ws[col] = Math.max(ws[col], s.w);
+      hs[line] = Math.max(hs[line], s.h);
+    });
+  }
+  const starts = (list: number[], gap: number) => {
+    let at = 0;
+    return list.map((v) => (at += v + gap) - v - gap);
+  };
+  return { ws, hs, xs: starts(ws, GAP[b.lane]), ys: starts(hs, LINE_GAP[b.lane]) };
+}
+
+function cell(members: FlowNode[], size: (n: FlowNode) => Size): Size {
   const most = { w: 0, h: 0 };
   for (const n of members) {
-    const s = cardSize(n);
+    const s = size(n);
     most.w = Math.max(most.w, s.w);
     most.h = Math.max(most.h, s.h);
   }
@@ -458,12 +513,12 @@ function placeCards(boxes: Box[], cards: Map<string, Card>, fold: boolean): void
       Object.assign(cards.get(b.id)!, { x: b.x, y: b.y });
       continue;
     }
-    const s = cell(b.members);
-    const cols = columns(b.lane, b.members.length, s);
+    const { ws, xs, ys } = gridPlaces(b, (n) => cards.get(n.id)!);
     b.members.forEach((n, i) => {
       const c = cards.get(n.id)!;
-      c.x = b.x + PAD + (i % cols) * (s.w + GAP[b.lane]) + (s.w - c.w) / 2;
-      c.y = b.y + HEAD + Math.floor(i / cols) * (s.h + LINE_GAP[b.lane]);
+      const col = i % ws.length;
+      c.x = b.x + PAD + xs[col] + (ws[col] - c.w) / 2;
+      c.y = b.y + HEAD + ys[Math.floor(i / ws.length)];
     });
   }
 }
@@ -671,11 +726,11 @@ function cardSpots(scene: Scene): Map<string, Spot> {
   const cards = new Map(scene.cards.map((c) => [c.id, c]));
   const out = new Map<string, Spot>();
   for (const b of scene.boxes) {
-    const s = cell(b.members);
-    const cols = columns(b.lane, b.members.length, s);
+    const { ws, hs, xs, ys } = gridPlaces(b, (n) => cards.get(n.id)!);
+    const cols = ws.length;
     const gap = GAP[b.lane];
     const gutters = [...Array(cols + 1)].map((_, k): Span => {
-      const right = b.x + PAD + k * (s.w + gap); // left edge of column k
+      const right = b.x + PAD + (k < cols ? xs[k] : xs[k - 1] + ws[k - 1] + gap); // left edge of column k
       return k === 0 ? [b.x, right] : k === cols ? [right - gap, b.x + b.w] : [right - gap, right];
     });
     b.members.forEach((n, i) => {
@@ -683,10 +738,14 @@ function cardSpots(scene: Scene): Map<string, Spot> {
       // Routes are a list of thin cards: always from the side, like pins of a chip.
       const list = b.lane === 'be';
       const line = Math.floor(i / cols);
+      const pitch = hs[line] + LINE_GAP[b.lane];
       out.set(n.id, {
         id: n.id, x: c.x, y: c.y, w: c.w, h: c.h, row: b.row,
         inner: {
-          box: b.id, col: i % cols, line, gutters, gapBelow: LINE_GAP[b.lane], top: b.y + HEAD, pitch: s.h + LINE_GAP[b.lane],
+          box: b.id, col: i % cols, line, gutters, gapBelow: LINE_GAP[b.lane], pitch,
+          // The router asks for the strip above and below the line of the card itself: with lines of
+          // different heights, count from where the first line would be if all were like this one.
+          top: b.y + HEAD + (ys[line] - line * pitch),
           openTop: !list && line === 0, openBottom: !list && i + cols >= b.members.length,
         },
       });

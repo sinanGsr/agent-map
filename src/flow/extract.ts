@@ -334,6 +334,10 @@ function classes(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
 // ---------- backend routes ----------
 
 const VERBS = 'get|post|put|patch|delete';
+/** Names that say "router" by themselves, also when it was made in another file. */
+const ROUTER_NAME = /(?:app|server|router|routes?|fastify|api)$/i;
+/** `const r = express.Router()`: such a name says nothing, but the line that makes it does. */
+const ROUTER_MADE = /\b(?:const|let|var)\s+(\w+)\s*(?::[^=;\n]+)?=\s*(?:new\s+)?(?:require\(\s*['"](?:express|fastify|hono|koa-router|@koa\/router|restify)['"]\s*\)|express|[fF]astify|Hono|(?:Koa)?Router|restify)(?:\.(?:Router|createServer))?\s*(?:<[^;\n()]*>)?\(/g;
 
 function routes(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
   const { code, mask } = c;
@@ -353,8 +357,10 @@ function routes(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
 
   if (f.lang === 'js') {
     if (/\b(express|Router|fastify|Fastify|Hono|Koa|restify)\s*(?:\.Router\s*)?[(<]/.test(mask) || /['"](express|fastify|hono|koa|@koa\/router|restify)['"]/.test(code)) {
-      const re = new RegExp(`\\b(\\w*(?:app|server|router|routes?|fastify|api))\\.(${VERBS}|all)\\(\\s*${STR}`, 'gi');
+      const made = new Set([...matches(ROUTER_MADE, code)].map((m) => m[1]));
+      const re = new RegExp(`\\b(\\w+)\\.(${VERBS}|all)\\(\\s*${STR}`, 'gi');
       for (const m of matches(re, code)) {
+        if (!ROUTER_NAME.test(m[1]) && !made.has(m[1])) continue;
         const path = m[3] ?? m[4] ?? m[5];
         const open = m.index + m[0].indexOf('(');
         if (!path.startsWith('/') && path !== '*') continue;

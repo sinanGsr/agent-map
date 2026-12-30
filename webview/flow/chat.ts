@@ -1,6 +1,7 @@
 // The chat at the right of the map. It only shows and sends; the conversation itself lives in the extension.
 // Here: the frame (width, folding away, "Working…") and the messages. See chatList.ts and chatComposer.ts.
-import type { ChatFromWebview, ChatStatus, ChatToWebview } from '../../src/shared/chat';
+import type { ChangedFile, ChatFromWebview, ChatStatus, ChatToWebview } from '../../src/shared/chat';
+import { createChanges } from './chatChanges';
 import { createComposer } from './chatComposer';
 import { createDrop } from './chatDrop';
 import { icon } from './chatIcons';
@@ -20,6 +21,8 @@ export interface ChatHost {
   post(msg: ChatFromWebview): void;
   /** Open a file of the map in the editor, after a click on its name. */
   open(file: string): void;
+  /** Show the change of a file that waits for keep or discard. */
+  review(id: string): void;
   saved: ChatSaved;
   save(state: ChatSaved): void;
 }
@@ -31,6 +34,8 @@ export interface Chat {
   /** The "drop it here" sign. Covers the map too, so it must not be inside the chat. */
   drop: HTMLElement;
   onMessage(msg: ChatToWebview): void;
+  /** The change on show in the place of the map; null: the map itself. */
+  showing(id: string | null): void;
 }
 
 const KEY_STEP = 24;
@@ -43,10 +48,16 @@ export function createChat(host: ChatHost): Chat {
   // ---------- parts ----------
 
   const spoken = h('div', { class: 'c-sr', role: 'status', 'aria-live': 'polite' });
+  const announce = (text: string) => void (spoken.textContent = text);
+  /** Files Claude changed that wait for keep or discard. */
+  let pending: ChangedFile[] = [];
+  const changes = createChanges({ post: host.post, review: host.review, announce, focusLost: () => composer.focus() });
   const list = createList({
     post: host.post,
     open: host.open,
-    announce: (text) => (spoken.textContent = text),
+    pending: (file) => pending.find((f) => f.file === file)?.id,
+    review: host.review,
+    announce,
     focusLost: () => composer.focus(),
     changed: (question) => {
       // Claude stands still until this is answered, so it must not stay hidden.
@@ -86,7 +97,7 @@ export function createChat(host: ChatHost): Chat {
   }, uris: (uris) => host.post({ type: 'chatDropped', uris }) });
   const working = h('div', { class: 'c-working' });
   const handle = h('div', { class: 'c-handle', role: 'separator', tabindex: 0, 'aria-orientation': 'vertical', 'aria-label': 'Resize the chat', title: 'Drag to resize, double-click for the normal width' });
-  const foot = h('div', { class: 'c-foot' }, h('div', { class: 'c-col' }, working, composer.el));
+  const foot = h('div', { class: 'c-foot' }, h('div', { class: 'c-col' }, working, changes.el, composer.el));
   const el = h('section', { id: 'chat', 'aria-label': 'Chat with Claude Code' }, handle, head, list.el, intro, foot, spoken);
   el.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !e.isComposing && status.busy) host.post({ type: 'chatStop' });
@@ -176,6 +187,7 @@ export function createChat(host: ChatHost): Chat {
     }
     status = next;
     composer.status(next);
+    changes.busy(next.busy);
     drawWorking();
   }
 
@@ -185,6 +197,7 @@ export function createChat(host: ChatHost): Chat {
     el,
     opener,
     drop,
+    showing: changes.shown,
     onMessage(msg) {
       switch (msg.type) {
         case 'chat':
@@ -198,7 +211,12 @@ export function createChat(host: ChatHost): Chat {
           setStatus(msg.status);
           break;
         case 'agentStep':
-          break; // for the cursor on the map
+        case 'chatChangeText':
+          break; // for the cursor on the map and the review
+        case 'chatChanges':
+          pending = msg.files;
+          changes.files(pending);
+          break;
         case 'chatInsert':
         case 'chatImage':
           show(true); // something was added to the message

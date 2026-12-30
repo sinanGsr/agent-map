@@ -106,6 +106,35 @@ label.c-option:hover { background: var(--vscode-list-hoverBackground); }
 .c-option small { display: block; line-height: 1.4; }
 .c-other { flex: 1; min-width: 0; max-width: 420px; padding: 2px 7px; font: inherit; border-radius: 4px; color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, var(--edge)); }
 
+/* files Claude changed: a drawer on top of the text box */
+.c-changes { container-type: inline-size; margin: 0 8px; border: 1px solid var(--edge); border-bottom: 0; border-radius: 9px 9px 0 0; overflow: hidden; background: color-mix(in srgb, var(--fg) 4%, var(--vscode-sideBar-background, var(--bg))); }
+.c-changehead, .c-changes li { display: flex; align-items: center; gap: 2px; padding: 0 5px 0 0; }
+.c-changehead { padding-top: 2px; padding-bottom: 2px; }
+.c-changes :focus-visible { outline-offset: -2px; }
+.c-changes .c-icon { flex: none; width: 14px; height: 14px; }
+.c-changes .c-count { font-size: 11px; }
+.c-summary, .c-change { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; height: 24px; border-radius: 5px; white-space: nowrap; }
+.c-summary { padding: 0 4px 0 7px; } .c-summary .c-icon { width: 12px; height: 12px; } .c-summary[aria-expanded=false] .c-icon { transform: rotate(-90deg); }
+.c-changed { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: .92em; }
+.c-all, .c-mark { flex: none; display: flex; align-items: center; justify-content: center; gap: 4px; min-width: 24px; height: 24px; border-radius: 5px; }
+.c-all { padding: 0 7px 0 5px; font-size: .92em; white-space: nowrap; color: var(--dim); }
+#chat .c-mark.c-discard { color: var(--dim); } #chat .c-keep .c-icon { color: var(--created); }
+#chat .c-keep:hover { color: var(--fg); background: color-mix(in srgb, var(--created) 18%, transparent); }
+#chat .c-discard:is(:hover, .asking):not([aria-disabled=true]) { color: var(--deleted); background: color-mix(in srgb, var(--deleted) 14%, transparent); }
+#chat .c-discard[aria-disabled=true] { opacity: .4; cursor: default; }
+/* Five rows; less in a low window, where the conversation needs the room more. */
+.c-changes ul { margin: 0; padding: 0 0 3px; list-style: none; max-height: min(133px, 17vh); overflow-y: auto; overscroll-behavior: contain; border-top: 1px solid var(--edge); }
+.c-changes li { height: 26px; } .c-changes li:hover { background: var(--vscode-list-hoverBackground, var(--soft)); }
+.c-changes li:has([aria-current]) { background: var(--vscode-list-inactiveSelectionBackground, var(--soft)); box-shadow: inset 2px 0 var(--ai); }
+.c-change { padding: 0 6px 0 10px; }
+/* The folder starts at nothing and takes what is left, so it is cut before the name is. */
+.c-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.c-folder { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 11px; color: var(--dim); }
+.c-new { flex: none; padding: 0 5px; border-radius: 4px; font-size: 10px; line-height: 15px; color: var(--created); background: color-mix(in srgb, var(--created) 15%, transparent); }
+/* No room for words: the icons stay, and so does a question. */
+@container (max-width: 330px) { .c-all { padding: 0 5px; } .c-all:not(.asking) > span { display: none; } }
+@container (max-width: 270px) { .c-changehead:has(.asking) .c-count { display: none; } }
+
 /* composer */
 .c-foot { flex: none; padding: 4px 0 10px; }
 .c-working { display: flex; align-items: center; gap: 8px; padding: 0 4px 6px; font-size: .92em; color: var(--dim); }
@@ -152,6 +181,6 @@ label.c-option:hover { background: var(--vscode-list-hoverBackground); }
 .c-meter i { width: 12px; height: 12px; border-radius: 50%; background: conic-gradient(currentColor var(--used), color-mix(in srgb, var(--fg) 16%, transparent) 0); mask: radial-gradient(circle, transparent 3px, #000 3.5px); }
 .c-meter.full { color: var(--edited); }
 /* The tab itself is a narrow column: side by side would leave no map, so the chat goes under it. */
-@media (max-width: 620px) { #chat { grid-area: 4 / 1 / auto / -1; width: auto !important; height: 45vh; border-left: 0; border-top: 1px solid var(--line); } .c-handle { display: none; } }
+@media (max-width: 620px) { #chat { grid-area: 4 / 1 / auto / -1; width: auto !important; height: 45vh; border-left: 0; border-top: 1px solid var(--line); } .c-handle { display: none; } .c-changes ul { max-height: 92px; } }
 
 @media (prefers-reduced-motion: reduce) { .c-dot.running { animation: none; } }

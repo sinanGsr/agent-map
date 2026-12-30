@@ -24,7 +24,10 @@ interface Entry {
 const MAX_WAITING = 3;
 /** What to leave out first. 'wait' and 'done' are never left out. */
 const LEAST: AgentStep['action'][][] = [['read', 'search'], ['run'], ['edit', 'create']];
-const isEdit = (s: MapStep) => s.action === 'edit' || s.action === 'create';
+export const isEdit = (s: MapStep) => s.action === 'edit' || s.action === 'create';
+
+/** An edit was made and must be seen; an end closes the edits before it, so it cannot be skipped either. */
+const lasting = (e: Entry) => isEdit(e.step) || e.step.action === 'done';
 
 export class AgentQueue {
   current?: Entry;
@@ -51,7 +54,7 @@ export class AgentQueue {
     }
     if (step.action === 'done') {
       this.thinking = undefined;
-      this.waiting = this.waiting.filter((e) => isEdit(e.step));
+      this.waiting = this.waiting.filter(lasting);
       this.waiting.push({ step, at: 0 });
       this.known.clear();
       return;
@@ -82,7 +85,7 @@ export class AgentQueue {
       const entry: Entry = { step, at: 0 };
       this.known.set(step.id, entry);
       // The user is being asked: do not make them wait for files read before.
-      if (step.action === 'wait') this.waiting = this.waiting.filter((e) => isEdit(e.step));
+      if (step.action === 'wait') this.waiting = this.waiting.filter(lasting);
       this.waiting.push(entry);
     }
     this.trim();
@@ -107,6 +110,8 @@ export class AgentQueue {
       c.endShown = now;
       return { kind: 'end', step: c.step };
     }
+    // Its result comes first, also when Claude is already thinking about the next thing.
+    if (c?.ended && c.endShown === undefined) return null;
     if (c && now < this.freeAt(c)) return null;
     const next = this.waiting.shift();
     if (next) {
@@ -150,6 +155,6 @@ export class AgentQueue {
 }
 
 /** Details that are missing in the newer message are still true. */
-function merge(old: MapStep, step: MapStep): MapStep {
+export function merge(old: MapStep, step: MapStep): MapStep {
   return { ...old, ...Object.fromEntries(Object.entries(step).filter(([, v]) => v !== undefined)) } as MapStep;
 }

@@ -1,5 +1,6 @@
-// The conversation next to the map. Agent Map edits nothing: the text goes unchanged to the user's own
-// Claude Code, and what that reports becomes chat entries, cursor steps and steps of the change set.
+// The conversation next to the map. The text goes unchanged to the user's own Claude Code, and what that
+// reports becomes chat entries, cursor steps and steps of the change set. Agent Map itself changes a file in
+// one case only: the user discards a change of Claude, or takes that back (changes.ts decides, `changeHost` writes).
 // Lives as long as the extension, because the webview is torn down whenever its tab is hidden.
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
@@ -12,6 +13,7 @@ import { isExcluded } from '../model/exclude';
 import type { ChatFromWebview, ChatImage, ChatInfo, ChatItem, ChatMode, ChatStatus, ChatToWebview } from '../shared/chat';
 import { claudeIdentity, findClaude } from '../sources/claudeCli';
 import { hooksIn } from '../sources/hooks/installHooks';
+import { Changes, stateOf, TEXT_MAX, TOO_LARGE, UNREADABLE, type ChangeHost, type FileState } from './changes';
 import { EditorLink, realPath } from './editorLink';
 import { loadChat, pastChats } from './history';
 import { parseApplied, parseContext, parseInfo } from './info';
@@ -55,6 +57,8 @@ export class ChatService implements vscode.Disposable {
   /** Our questions to Claude Code that are still open, by request id. */
   private readonly asked = new Map<string, (data: unknown) => void>();
   private readonly editor: EditorLink;
+  /** Outlives "New chat": the files are still changed. */
+  private readonly changes: Changes;
   private chats = 0;
   private protocol: Protocol;
   private session: ChatSession | undefined;
@@ -88,6 +92,7 @@ export class ChatService implements vscode.Disposable {
     private readonly flow: FlowService,
   ) {
     this.protocol = this.newProtocol();
+    this.changes = new Changes(this.changeHost());
     this.mode = state.get<ChatMode>(MODE_KEY, 'auto');
     this.model = state.get(MODEL_KEY, '');
     this.effort = state.get(EFFORT_KEY, '');
@@ -105,6 +110,7 @@ export class ChatService implements vscode.Disposable {
       ...(step ? [{ type: 'agentStep' as const, step }] : []),
       { type: 'chatInfo', info: this.info },
       this.editor.active(),
+      this.changes.message(),
     ];
   }
 
@@ -162,6 +168,16 @@ export class ChatService implements vscode.Disposable {
         break;
       case 'chatAnswer':
         this.apply(this.protocol.answer(msg.id, msg.allow, msg.answers));
+        break;
+      case 'chatChangeShow':
+        this.changes.show(msg.id);
+        break;
+      case 'chatChangeKeep':
+        this.changes.keep(msg.ids);
+        break;
+      case 'chatChangeDiscard':
+        // One after the other with sending: Claude must not start in the middle of it.
+        this.queue(() => this.discard(msg.ids), (err) => `Could not discard the changes. ${err}`);
         break;
     }
   }
@@ -240,6 +256,46 @@ export class ChatService implements vscode.Disposable {
     }
     await this.state.update(CONFIRMED_KEY, dirs);
     return true;
+  }
+
+  // --- keep or discard ---
+
+  private async discard(ids: string[]): Promise<void> {
+    const done = await this.changes.discard(ids);
+    if (!done) return;
+    const what = done.names.length === 1 ? done.names[0] : `${done.names.length} files`;
+    // Not awaited: the message may stay for a long time, and the chat goes on.
+    void vscode.window.showInformationMessage(`Discarded the changes in ${what}`, 'Undo').then((answer) => {
+      if (answer === 'Undo') this.queue(() => done.undo(), (err) => `Could not undo. ${err}`);
+    });
+  }
+
+  private changeHost(): ChangeHost {
+    const env = this.toolEnv();
+    return {
+      read: readState,
+      write: async (abs, bytes) => vscode.workspace.fs.writeFile(vscode.Uri.file(abs), bytes),
+      trash: async (abs) => vscode.workspace.fs.delete(vscode.Uri.file(abs), { useTrash: true }),
+      dirty: (abs) => {
+        const real = realPath(abs);
+        const open = [...vscode.workspace.textDocuments, ...vscode.workspace.notebookDocuments];
+        return open.some((d) => d.isDirty && d.uri.scheme === 'file' && (d.uri.fsPath === abs || realPath(d.uri.fsPath) === real));
+      },
+      busy: () => this.protocol.busy,
+      confirm: async (names) => {
+        const ok = await vscode.window.showWarningMessage(
+          names.length === 1 ? `${names[0]} was changed after Claude's edit.` : `${names.length} files were changed after Claude's edits.`,
+          { modal: true, detail: `${names.length === 1 ? '' : `${names.map((n) => `• ${n}`).join('\n')}\n\n`}Discarding puts back the text from before Claude. The later changes are lost as well.` },
+          'Discard anyway',
+        );
+        return ok === 'Discard anyway';
+      },
+      resolve: env.resolve,
+      name: env.shortPath,
+      file: env.fileKey,
+      notice: (text) => this.notice('info', text),
+      post: (msg) => this.posted.fire(msg),
+    };
   }
 
   // --- the process ---
@@ -468,15 +524,21 @@ export class ChatService implements vscode.Disposable {
         break;
       case 'turnEnd':
         this.record({ kind: 'stop' });
+        this.changes.turnEnd();
         this.ask('get_context_usage', {}, (data) => {
           this.context = parseContext(data);
           this.postStatus();
         });
         break;
       case 'toolStart':
+        this.changes.start(e.id, e.tool, e.abs); // first: Claude Code may write any moment
         this.record({ kind: 'tool', phase: 'pre', id: e.id, tool: e.tool, path: this.relative(e.abs), added: 0, removed: 0 });
         break;
+      case 'toolReady':
+        this.changes.ready(e.id);
+        break;
       case 'toolEnd': {
+        this.changes.end(e);
         if (!e.ok) break; // Claude Code calls PostToolUse only for tools that worked
         const tool = { kind: 'tool' as const, id: e.id, tool: e.tool, path: this.relative(e.abs), added: e.added, removed: e.removed };
         this.record({ ...tool, phase: 'pre', existed: e.existed });
@@ -595,6 +657,18 @@ export class ChatService implements vscode.Disposable {
     if (this.streamTimer) clearTimeout(this.streamTimer);
     this.editor.dispose();
     this.posted.dispose();
+  }
+}
+
+/** Only "it is not there" means missing. A file we may not read exists, and must not be taken for a new one. */
+function readState(abs: string): FileState {
+  try {
+    const info = statSync(abs);
+    if (!info.isFile()) return UNREADABLE;
+    return info.size > TEXT_MAX ? TOO_LARGE : stateOf(readFileSync(abs));
+  } catch (err) {
+    const { code } = err as NodeJS.ErrnoException;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? { kind: 'missing' } : UNREADABLE;
   }
 }
 

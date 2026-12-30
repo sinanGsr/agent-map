@@ -34,7 +34,11 @@ export class TrailFeed {
     }
     // An old prompt picked in the sidebar is history: that is what replay is for.
     const out = a.running || (this.leading && !fresh) ? news.flatMap(asSteps) : [];
-    if (a.running) this.leading ||= out.length > 0;
+    if (a.running && fresh && this.leading) {
+      // Another prompt took over and nobody said that the old one ended. Its steps count from 1 again.
+      this.leading = out.length > 0;
+      out.unshift({ id: 'trail-done', phase: 'end', action: 'done' });
+    } else if (a.running) this.leading ||= out.length > 0;
     else if (this.leading) {
       this.leading = false;
       out.push({ id: 'trail-done', phase: 'end', action: 'done' });

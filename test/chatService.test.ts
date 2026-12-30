@@ -1,7 +1,10 @@
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatToWebview } from '../src/shared/chat';
 
-const fake = vi.hoisted(() => ({ sessions: [] as any[], hooked: false, trusted: true, answer: 'Start Claude Code' as string | undefined, asked: [] as string[] }));
+const fake = vi.hoisted(() => ({ sessions: [] as any[], hooked: false, trusted: true, answer: 'Start Claude Code' as string | undefined, asked: [] as string[], docs: [] as any[], info: [] as string[], undo: undefined as undefined | (() => void), trashed: [] as string[] }));
 
 vi.mock('vscode', () => ({
   EventEmitter: class {
@@ -11,8 +14,21 @@ vi.mock('vscode', () => ({
     dispose() {}
   },
   Uri: { file: (fsPath: string) => ({ fsPath }) },
-  workspace: { get isTrusted() { return fake.trusted; } },
-  window: { onDidChangeActiveTextEditor: () => ({ dispose() {} }), onDidChangeTextEditorSelection: () => ({ dispose() {} }), showWarningMessage: async (_: string, o: { detail: string }) => (fake.asked.push(o.detail), fake.answer) },
+  workspace: {
+    get isTrusted() { return fake.trusted; },
+    get textDocuments() { return fake.docs; },
+    notebookDocuments: [],
+    fs: {
+      writeFile: async (u: { fsPath: string }, b: Uint8Array) => writeFileSync(u.fsPath, b),
+      delete: async (u: { fsPath: string }, o: { useTrash?: boolean }) => {
+        if (!o.useTrash) throw new Error('only to the trash');
+        fake.trashed.push(u.fsPath);
+        rmSync(u.fsPath);
+      },
+    },
+  },
+  window: { onDidChangeActiveTextEditor: () => ({ dispose() {} }), onDidChangeTextEditorSelection: () => ({ dispose() {} }), showWarningMessage: async (_: string, o: { detail: string }) => (fake.asked.push(o.detail), fake.answer),
+    showInformationMessage: (text: string) => (fake.info.push(text), new Promise((done) => (fake.undo = () => done('Undo')))) },
 }));
 vi.mock('../src/sources/hooks/installHooks', () => ({ hooksIn: async () => (fake.hooked ? 'x' : undefined) }));
 vi.mock('../src/chat/session', () => ({
@@ -42,14 +58,14 @@ vi.mock('../src/chat/session', () => ({
 
 import { ChatService, streamPause } from '../src/chat/chatService';
 
-function setup(store = new Map<string, unknown>()) {
+function setup(store = new Map<string, unknown>(), dir = '/app') {
   const events: any[] = [];
   const owned = new Set<string>();
-  const roots = [{ key: 'app', dir: '/app' }, { key: 'api', dir: '/api' }];
+  const roots = [{ key: 'app', dir }, { key: 'api', dir: '/api' }];
   const flow = {
-    agent: { folder: { uri: { fsPath: '/app' } }, applyEvent: (e: unknown) => events.push(e), ownSession: (id: string, own = true) => own ? owned.add(id) : owned.delete(id), chooseSource: async () => {} },
+    agent: { folder: { uri: { fsPath: dir } }, applyEvent: (e: unknown) => events.push(e), ownSession: (id: string, own = true) => own ? owned.add(id) : owned.delete(id), chooseSource: async () => {} },
     roots: () => roots,
-    keyFor: ({ fsPath }: { fsPath: string }) => (fsPath.startsWith('/app/') ? fsPath.slice(1) : undefined),
+    keyFor: ({ fsPath }: { fsPath: string }) => (fsPath.startsWith(`${dir}/`) ? `app${fsPath.slice(dir.length)}` : undefined),
   };
   const state = { get: (k: string, d: unknown) => store.get(k) ?? d, update: async (k: string, v: unknown) => void store.set(k, v) };
   const chat = new ChatService(state as any, flow as any);
@@ -70,7 +86,7 @@ const result = { type: 'result', subtype: 'success', result: '' };
 describe('ChatService', () => {
   beforeEach(() => {
     vi.useFakeTimers();
-    Object.assign(fake, { sessions: [], hooked: false, trusted: true, answer: 'Start Claude Code', asked: [] });
+    Object.assign(fake, { sessions: [], hooked: false, trusted: true, answer: 'Start Claude Code', asked: [], docs: [], info: [], undo: undefined, trashed: [] });
   });
   afterEach(() => void vi.useRealTimers());
 
@@ -320,5 +336,111 @@ describe('ChatService', () => {
     chat.handle({ type: 'chatFiles', query: 'boo' });
     await vi.advanceTimersByTimeAsync(1);
     expect(found()).toHaveLength(2);
+  });
+});
+
+describe('keep or discard', () => {
+  let dir = '';
+  beforeEach(() => {
+    vi.useFakeTimers();
+    Object.assign(fake, { sessions: [], hooked: false, trusted: true, answer: 'Start Claude Code', asked: [], docs: [], info: [], undo: undefined, trashed: [] });
+    dir = realpathSync(mkdtempSync(path.join(tmpdir(), 'agent-map-')));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const settle = () => vi.advanceTimersByTimeAsync(0);
+
+  /** Claude changed a.ts and created b.ts; the turn is over. */
+  async function worked(root = dir) {
+    const t = setup(undefined, root);
+    writeFileSync(path.join(dir, 'a.ts'), 'one\r\ntwo\r\n');
+    chmodSync(path.join(dir, 'a.ts'), 0o755);
+    await t.send('x');
+    const call = (id: string, name: string, input: object) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input }] } });
+    const done = (id: string, tool_use_result: object) => ({ type: 'user', tool_use_result, message: { content: [{ type: 'tool_result', tool_use_id: id }] } });
+    const s = fake.sessions.at(-1);
+    s.feed(init, call('t1', 'Edit', { file_path: path.join(dir, 'a.ts'), old_string: 'two', new_string: '2' }));
+    writeFileSync(path.join(dir, 'a.ts'), 'one\r\n2\r\n');
+    s.feed(done('t1', { originalFile: null, structuredPatch: [{ oldStart: 1, newStart: 1, lines: [' one', '-two', '+2'] }] }));
+    s.feed(call('t2', 'Write', { file_path: path.join(dir, 'b.ts'), content: 'b\n' }));
+    writeFileSync(path.join(dir, 'b.ts'), 'b\n');
+    s.feed(done('t2', { type: 'create', originalFile: null, structuredPatch: [] }), result);
+    const files = () => (t.chat.snapshot().find((m) => m.type === 'chatChanges') as any).files;
+    return { ...t, files, ids: () => files().map((f: any) => f.id) };
+  }
+
+  it('lists the files, also after "new chat" and in a new webview', async () => {
+    const t = await worked();
+    expect(t.files()).toMatchObject([
+      { name: 'app/a.ts', file: 'app/a.ts', state: 'edited', added: 1, removed: 1 },
+      { name: 'app/b.ts', file: 'app/b.ts', state: 'created', added: 1, removed: 0 },
+    ]);
+    expect(t.posts.filter((p) => p.type === 'chatChanges')).toHaveLength(2);
+    t.chat.handle({ type: 'chatNew' });
+    expect(t.files()).toHaveLength(2);
+    t.chat.handle({ type: 'chatChangeKeep', ids: t.ids() });
+    expect(t.files()).toEqual([]);
+    expect(readFileSync(path.join(dir, 'a.ts'), 'utf8')).toBe('one\r\n2\r\n');
+  });
+
+  it('puts the files back as they were, and undoes that', async () => {
+    const t = await worked();
+    t.chat.handle({ type: 'chatChangeDiscard', ids: t.ids() });
+    await settle();
+    expect(readFileSync(path.join(dir, 'a.ts'), 'utf8')).toBe('one\r\ntwo\r\n');
+    expect(statSync(path.join(dir, 'a.ts')).mode & 0o777).toBe(0o755);
+    expect(fake.trashed).toEqual([path.join(dir, 'b.ts')]);
+    expect(fake.info).toEqual(['Discarded the changes in 2 files']);
+    expect(t.files()).toEqual([]);
+    fake.undo!();
+    await settle();
+    expect(readFileSync(path.join(dir, 'a.ts'), 'utf8')).toBe('one\r\n2\r\n');
+    expect(existsSync(path.join(dir, 'b.ts'))).toBe(true);
+    expect(t.files()).toHaveLength(2);
+  });
+
+  it('needs "Discard anyway" for later edits, and saved documents', async () => {
+    const t = await worked();
+    writeFileSync(path.join(dir, 'a.ts'), 'mine');
+    fake.answer = undefined;
+    t.chat.handle({ type: 'chatChangeDiscard', ids: t.ids() });
+    await settle();
+    expect(readFileSync(path.join(dir, 'a.ts'), 'utf8')).toBe('mine');
+    expect(fake.trashed).toEqual([]);
+    fake.answer = 'Discard anyway';
+    fake.docs = [{ isDirty: true, uri: { scheme: 'file', fsPath: path.join(dir, 'a.ts') } }];
+    t.chat.handle({ type: 'chatChangeDiscard', ids: [t.ids()[0]] });
+    await settle();
+    expect(t.texts().at(-1)).toContain('Save or undo your own changes first');
+    fake.docs = [];
+    t.chat.handle({ type: 'chatChangeDiscard', ids: [t.ids()[0]] });
+    await settle();
+    expect(readFileSync(path.join(dir, 'a.ts'), 'utf8')).toBe('one\r\ntwo\r\n');
+    expect(fake.info).toEqual(['Discarded the changes in app/a.ts']);
+  });
+
+  it('refuses while Claude works', async () => {
+    const t = await worked();
+    await t.send('more');
+    t.chat.handle({ type: 'chatChangeDiscard', ids: t.ids() });
+    await settle();
+    expect(t.texts().at(-1)).toContain('still working');
+    expect(t.files()).toHaveLength(2);
+  });
+
+  it('works in a project that was opened through a symbolic link', async () => {
+    const link = `${dir}-link`;
+    symlinkSync(dir, link);
+    try {
+      const t = await worked(link);
+      expect(t.files().map((f: any) => f.name)).toEqual(['app/a.ts', 'app/b.ts']);
+      t.chat.handle({ type: 'chatChangeDiscard', ids: t.ids() });
+      await settle();
+      expect(readFileSync(path.join(dir, 'a.ts'), 'utf8')).toBe('one\r\ntwo\r\n');
+    } finally {
+      unlinkSync(link);
+    }
   });
 });

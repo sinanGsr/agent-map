@@ -1,0 +1,95 @@
+/* The change of one file, in the place of the map. Everything is scoped to #review. */
+#review { grid-area: 2 / 1; position: relative; min-width: 0; min-height: 0; height: 100%; z-index: 3; display: flex; flex-direction: column; overflow: hidden; container-type: inline-size;
+  background: var(--bg); color: var(--fg); cursor: auto; touch-action: auto; outline: none;
+  --add-line: var(--vscode-diffEditor-insertedLineBackground, color-mix(in srgb, var(--created) 15%, transparent));
+  --del-line: var(--vscode-diffEditor-removedLineBackground, color-mix(in srgb, var(--deleted) 16%, transparent));
+  --add-part: var(--vscode-diffEditor-insertedTextBackground, color-mix(in srgb, var(--created) 28%, transparent));
+  --del-part: var(--vscode-diffEditor-removedTextBackground, color-mix(in srgb, var(--deleted) 30%, transparent));
+  --t-comment: #7fa66f; --t-string: #dba187; --t-keyword: #6cb1ea; --t-number: #b9d3ac; }
+/* Dark enough to be read on the red and green lines too. */
+body.vscode-light #review { --t-comment: #46703a; --t-string: #a31515; --t-keyword: #1f3fd0; --t-number: #0b6b4b; }
+body.vscode-high-contrast #review { --t-comment: #8fc67a; --t-string: #f0b39a; --t-keyword: #7cc4ff; --t-number: #c8e6b8; }
+body.vscode-high-contrast-light #review { --t-comment: #3d5a33; --t-string: #8a1010; --t-keyword: #0f2fa8; --t-number: #07543a; }
+
+/* header */
+.r-head { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+#review button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; border-radius: 5px; white-space: nowrap; }
+#review button:disabled { opacity: .45; cursor: not-allowed; }
+#review .c-icon { flex: none; width: 14px; height: 14px; }
+.r-back { padding: 3px 8px 3px 4px; color: var(--vscode-textLink-foreground); }
+.r-back .c-icon { transform: rotate(90deg); }
+.r-title { flex: 1 1 170px; min-width: 0; display: flex; align-items: baseline; gap: 10px; }
+.r-name { display: flex; min-width: 0; margin: 0; font-size: 13px; font-weight: 400; white-space: nowrap; }
+.r-name b { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+/* Too narrow: the start of the folder goes first, its end says more. */
+.r-folder { flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; direction: rtl; color: var(--dim); }
+.r-facts { flex: none; display: flex; align-items: baseline; gap: 6px; font-variant-numeric: tabular-nums; }
+.r-state { padding: 0 6px; border: 1px solid color-mix(in srgb, var(--s) 65%, transparent); border-radius: 9px; font-size: 11px; line-height: 16px; --s: var(--edited); }
+.r-state.created { --s: var(--created); } .r-state.deleted { --s: var(--deleted); }
+.r-add { color: var(--created); } .r-del { color: var(--deleted); }
+.r-tools { flex: 0 1 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.r-steps { display: flex; align-items: center; gap: 1px; }
+.r-count { min-width: 44px; text-align: center; white-space: nowrap; color: var(--dim); font-variant-numeric: tabular-nums; }
+#review .r-arrow { width: 22px; height: 22px; }
+.r-arrow.up .c-icon { transform: rotate(180deg); } .r-arrow.left .c-icon { transform: rotate(90deg); } .r-arrow.right .c-icon { transform: rotate(-90deg); }
+#review :is(.r-arrow, .r-plain, .r-back):not(:disabled):hover { background: var(--vscode-toolbar-hoverBackground, color-mix(in srgb, var(--fg) 12%, transparent)); }
+.r-plain { padding: 3px 8px; }
+.r-decide { display: flex; gap: 6px; margin-left: auto; }
+.r-decide button { padding: 3px 10px 3px 7px; border: 1px solid var(--line); }
+.r-discard:not(:disabled):hover { border-color: var(--deleted); background: color-mix(in srgb, var(--deleted) 15%, transparent); }
+#review .r-keep { background: var(--vscode-button-background); color: var(--vscode-button-foreground); border-color: var(--vscode-contrastBorder, transparent); }
+#review .r-keep:not(:disabled):hover { background: var(--vscode-button-hoverBackground); }
+@container (max-width: 620px) {
+  .r-title { flex-basis: 60%; }
+  .r-back span, .r-plain span, .r-count span { display: none; }
+  .r-back, .r-plain { padding: 4px; }
+  .r-tools { flex: 1 1 100%; }
+}
+
+/* code */
+.r-banner { flex: none; margin: 0; padding: 5px 12px; border-bottom: 1px solid var(--line); color: var(--dim); }
+.r-body { flex: 1; min-height: 0; position: relative; display: flex; }
+.r-message { flex: 1; display: grid; place-items: center; padding: 20px; text-align: center; color: var(--dim); font-size: 13px; }
+/* Mostly the text is there at once; a flash of "Loading" would only be noise. */
+.r-message.waiting { animation: r-wait .01s .4s both; }
+@keyframes r-wait { from { opacity: 0; } }
+.r-code { flex: 1; min-width: 0; overflow: auto; contain: strict; overscroll-behavior: contain; user-select: text; -webkit-user-select: text;
+  font-family: var(--vscode-editor-font-family, Menlo, Consolas, monospace); font-size: var(--vscode-editor-font-size, 12px); font-weight: var(--vscode-editor-font-weight, normal); tab-size: 4; }
+/* The numbers would cover a normal outline. */
+.r-code:focus-visible { outline: none; }
+.r-body:has(> .r-code:focus-visible)::after { content: ''; position: absolute; inset: 0 10px 0 0; border: 1px solid var(--vscode-focusBorder); pointer-events: none; z-index: 2; }
+/* As wide as the longest line, so the colours run on when it is scrolled sideways. */
+.r-lines { --numbers: calc(var(--digits) * 2ch + 5ch + 14px); position: relative; min-width: calc(var(--columns) * 1ch + var(--numbers)); }
+.r-lines.one { --numbers: calc(var(--digits) * 1ch + 4ch + 14px); }
+.r-line { position: absolute; left: 0; width: 100%; height: var(--row); line-height: var(--row); display: flex; --tint: transparent; }
+.r-line.add { --tint: var(--add-line); --edge: var(--created); --part: var(--add-part); }
+.r-line.del { --tint: var(--del-line); --edge: var(--deleted); --part: var(--del-part); }
+.r-line code { flex: 1; font: inherit; white-space: pre; background: var(--tint); }
+/* The numbers stay when the code is scrolled sideways, so they need a solid ground below the tint. */
+.r-gutter { flex: none; position: sticky; left: 0; z-index: 1; width: var(--numbers); display: flex; user-select: none; -webkit-user-select: none; background: linear-gradient(var(--tint), var(--tint)), var(--bg); }
+.r-gutter i { font-style: normal; text-align: right; color: var(--vscode-editorLineNumber-foreground, var(--dim)); }
+.r-old, .r-now { width: calc(var(--digits) * 1ch + 1ch); }
+.r-old { margin-left: 6px; }
+.r-lines.one :is(.r-old, .r-now):empty { display: none; }
+.r-gutter .r-sign { width: 3ch; margin-left: auto; text-align: center; color: var(--fg); font-weight: 700; }
+/* The change the arrows stand on. */
+.r-line:is(.add, .del) .r-gutter { box-shadow: inset 2px 0 color-mix(in srgb, var(--edge) 45%, transparent); }
+.r-line.on:is(.add, .del) .r-gutter { box-shadow: inset 4px 0 var(--edge); }
+.r-line.on:not(.add, .del) .r-gutter { box-shadow: inset 4px 0 var(--line); }
+.r-part { background: var(--part); border-radius: 2px; }
+.t-comment { color: var(--t-comment); font-style: italic; } .t-string { color: var(--t-string); } .t-keyword { color: var(--t-keyword); } .t-number { color: var(--t-number); }
+.r-more { color: var(--dim); }
+#review .r-fold { justify-content: flex-start; border-radius: 0; color: var(--dim); font-family: var(--vscode-font-family); font-size: 11.5px; background: color-mix(in srgb, var(--fg) 6%, var(--bg)); }
+#review .r-fold:hover { color: var(--fg); background: color-mix(in srgb, var(--fg) 12%, var(--bg)); }
+.r-fold:focus-visible { outline-offset: -2px; }
+.r-fold span { position: sticky; left: 12px; display: flex; align-items: center; gap: 7px; }
+.r-strip { flex: none; width: 10px; border-left: 1px solid var(--line); cursor: pointer; }
+.r-strip > div { position: relative; }
+.r-strip i { position: absolute; left: 2px; right: 1px; }
+.r-strip .add { background: var(--created); } .r-strip .del { background: var(--deleted); }
+.r-strip .both { background: linear-gradient(90deg, var(--deleted) 50%, var(--created) 50%); }
+
+/* High contrast: lines instead of soft tints. */
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) #review { --add-line: color-mix(in srgb, var(--created) 14%, transparent); --del-line: color-mix(in srgb, var(--deleted) 14%, transparent); --add-part: transparent; --del-part: transparent; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .r-part { text-decoration: underline 2px var(--edge); text-underline-offset: 3px; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) #review button:disabled { opacity: .7; }

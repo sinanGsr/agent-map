@@ -6,11 +6,22 @@ import { h } from './dom';
 /** Rough height of each piece in px, to stop before the screen is full. */
 const HEIGHT: Record<WireItem['kind'], number> = { title: 18, text: 12, input: 24, button: 22, image: 38, list: 54, map: 62, tabs: 18, toggle: 16, chart: 44 };
 const ROOM = { phone: 186, browser: 116 };
+/** More than this and the screen is all one sees. */
+const MOST = 340;
 
-export function preview(n: FlowNode): HTMLElement {
+/** Height that shows every piece, for a screen that is being worked on: the new field must not be the one cut off. */
+export function fullRoom(n: FlowNode): number {
+  const all = (n.wire ?? []).reduce((sum, w) => sum + HEIGHT[w.kind], 0);
+  return Math.max(ROOM[n.device ?? 'browser'], Math.min(MOST, all + 4));
+}
+
+/** How much higher than usual its card has to be for that. */
+export const extraRoom = (n: FlowNode) => fullRoom(n) - ROOM[n.device ?? 'browser'];
+
+export function preview(n: FlowNode, full = false): HTMLElement {
   const device = n.device ?? 'browser';
   const items: HTMLElement[] = [];
-  let left = ROOM[device];
+  let left = full ? fullRoom(n) : ROOM[device];
   for (const [i, item] of (n.wire ?? []).entries()) {
     if (HEIGHT[item.kind] > left) continue;
     left -= HEIGHT[item.kind];

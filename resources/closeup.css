@@ -1,0 +1,46 @@
+/* The close-up: only what Claude is changing and what that is connected to (webview/flow/closeup*.ts). */
+
+/* Changed cards. The heights are added up in closeupCards.ts: change both or the content no longer fits. */
+/* "close" is also the class of the x buttons in flow.css, hence the first line. */
+.card.close { font-size: 12px; line-height: normal; padding: 0; }
+.card.close.be:not(.folded) { display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 0; padding: 7px 9px; border-width: 1px; }
+.card.close .route { flex: none; display: flex; align-items: center; gap: 8px; height: 20px; min-width: 0; }
+.card.close .route b { line-height: 18px; }
+.card.close .where { flex: none; display: flex; align-items: center; gap: 7px; height: 16px; font-size: 10.5px; line-height: 16px; color: var(--dim); white-space: nowrap; }
+.card.close .where .file { overflow: hidden; text-overflow: ellipsis; }
+.card.close .where i { flex: none; font-style: normal; font-weight: 600; font-variant-numeric: tabular-nums; }
+.card.close .where .add { color: var(--created); }
+.card.close .where .del { color: var(--deleted); }
+
+.card.close .code { flex: none; margin-top: 6px; padding: 4px 0; border-radius: 5px; overflow: hidden; background: color-mix(in srgb, var(--fg) 5%, var(--bg));
+  font: 10.5px/15px var(--vscode-editor-font-family, monospace); }
+.card.close .code > span { display: block; height: 15px; padding: 0 7px 0 4px; overflow: hidden; white-space: pre; text-overflow: ellipsis; color: var(--dim); }
+.card.close .code i { display: inline-block; width: 13px; font-style: normal; text-align: center; }
+.card.close .code .add { color: var(--fg); background: color-mix(in srgb, var(--created) 17%, transparent); }
+.card.close .code .del { color: var(--fg); background: color-mix(in srgb, var(--deleted) 15%, transparent); }
+.card.close .code .add i { color: var(--created); }
+.card.close .code .del i { color: var(--deleted); }
+
+.card.close.table { justify-content: flex-start; padding: 24px 14px 10px; border-width: 1px; border-radius: 50% / 11px; }
+.card.close.table::before { inset: -1px -1px auto; }
+.card.close.table > b { height: 16px; line-height: 16px; }
+.card.close.table ul { flex: none; }
+/* not by colour alone */
+.card.close.table li.touched { margin: 0 -5px; padding: 0 5px; border-radius: 3px; font-weight: 600; background: color-mix(in srgb, var(--created) 26%, transparent); }
+
+/* Changed stands out, connected steps back a little. */
+#view.closeup { --glow: 0 0 0 2.5px color-mix(in srgb, var(--ai) 75%, transparent), 0 0 20px 3px color-mix(in srgb, var(--ai) 32%, transparent); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) #view.closeup { --glow: 0 0 0 3px var(--ai); }
+#view.closeup .card.close:not(.screen), #view.closeup .card.close.screen .device { box-shadow: var(--glow); }
+/* every line is lit here, so flow.css dims only what is not on a hovered path, and further than this */
+#view.closeup .card.lit:not(.close) { opacity: .85; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) #view.closeup .card.lit:not(.close) { opacity: 1; }
+
+/* What this is, and the way back. max-content: with left: 50% it would get only half of the width. */
+#closebar { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); z-index: 2; width: max-content; max-width: calc(100% - 28px); display: flex; align-items: stretch; overflow: hidden; cursor: default; white-space: nowrap;
+  border: 1px solid var(--line); border-radius: 7px; background: var(--vscode-editorWidget-background, var(--bg)); box-shadow: 0 2px 8px #0003; }
+#closebar .what { min-width: 0; padding: 5px 11px; overflow: hidden; text-overflow: ellipsis; }
+#closebar .what::before { content: ''; display: inline-block; width: 7px; height: 7px; margin-right: 7px; border-radius: 50%; background: var(--ai); vertical-align: 1px; }
+#closebar button { flex: none; padding: 5px 11px; border-left: 1px solid var(--line); }
+#closebar button:hover { background: var(--vscode-toolbar-hoverBackground); }
+#closebar button:focus-visible { outline-offset: -2px; }

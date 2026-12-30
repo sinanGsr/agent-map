@@ -4,7 +4,8 @@ import type { AgentStep, ChatToWebview } from '../../src/shared/chat';
 import type { FlowGraph, FlowNode, WireItem } from '../../src/shared/flow';
 import { AgentCursor, popIn, type Mood, type Pt } from './agentCursor';
 import { cameraFor, Follower, type Camera } from './agentFollow';
-import { AgentQueue, type MapStep, type Turn } from './agentQueue';
+import { AgentQueue, isEdit, type MapStep, type Turn } from './agentQueue';
+import { WorkLog } from './agentWork';
 import { freshItems, targetOf, type AgentTarget } from './agentTarget';
 import { TrailFeed, type Recorded } from './agentTrail';
 import { nameOfPiece, result, say, type Scenery } from './agentWords';
@@ -21,6 +22,9 @@ export interface AgentHost {
   camera(): Camera;
   /** Move the map. The host calls `sync` in the frame that shows it. */
   setCamera(c: Camera): void;
+  /** Draw only these edits and what they are connected to; null: the normal map again. True: it was drawn anew. */
+  closeUp(work: MapStep[] | null): boolean;
+  closeUpOn(): boolean;
   /** Leave the replay: something new is happening. */
   live(): void;
   follow: boolean;
@@ -55,6 +59,13 @@ export function createAgent(host: AgentHost) {
   const queue = new AgentQueue();
   const feed = new TrailFeed();
   const follower = new Follower();
+  const log = new WorkLog();
+  /** The user went back to the whole map: it stays that way until this work is done. */
+  let dismissed = false;
+  /** `done` was shown. The next step belongs to other work. */
+  let over = false;
+  /** The host is drawing because of a step that is just beginning: that step says where to go. */
+  let swapping = false;
   let follow = host.follow;
   const followBtn = h('button', { id: 'follow', hidden: true, onclick: () => setFollow(!follow) });
 
@@ -86,6 +97,7 @@ export function createAgent(host: AgentHost) {
   let frame = 0;
   let timer: number | undefined;
   let restTimer: number | undefined;
+  let lateTimer: number | undefined;
 
   const now = () => performance.now();
   const sync = () => cursor.sync(host.camera(), size);
@@ -109,13 +121,19 @@ export function createAgent(host: AgentHost) {
       turn = stepped = true;
       if (replaying !== null) host.live();
     }
+    log.note(s);
     queue.push(s);
     pump();
+    // Denied or failed. The cursor may be elsewhere by now, but the picture must not go on claiming that change.
+    if (isEdit(s) && s.phase === 'end' && s.ok === false && host.closeUpOn()) catchUp();
   }
 
   function onActivity(a: Recorded): void {
     const steps = feed.take(a, turn || now() < echoUntil);
-    steps.forEach((s) => queue.push(s));
+    for (const s of steps) {
+      log.note(s);
+      queue.push(s);
+    }
     if (steps.length) pump();
   }
 
@@ -162,11 +180,13 @@ export function createAgent(host: AgentHost) {
 
   function begin(given: MapStep, hurry: boolean): void {
     clearTimeout(restTimer);
-    if (given.action === 'done' && !cursor.visible) return;
+    if (given.action === 'done' && !cursor.visible) return endCloseUp();
+    if (over) endCloseUp();
     // It may be over already, but the user sees it only now.
     const s: MapStep = given.action === 'done' ? given : { ...given, phase: 'start' };
     step = s;
     if (s.file && replaying === null) work = s;
+    closeUp(s);
     aim(s);
     const first = !cursor.visible;
     if (first) {
@@ -177,8 +197,18 @@ export function createAgent(host: AgentHost) {
     cursor.show();
     if (followBtn.hidden) setFollow(follow);
     cursor.say(say(s, target, place ?? scenery()), { typed: typed(s), tone: s.action === 'wait' ? 'ask' : s.action === 'done' ? 'good' : undefined });
-    if (s.action === 'done') restTimer = window.setTimeout(() => cursor.leave(), REST);
+    if (s.action === 'done') {
+      over = true;
+      restTimer = window.setTimeout(rest, REST);
+    }
     go(hurry);
+  }
+
+  /** The work was over for a moment: back to the normal map, but not out of the user's hand. */
+  function rest(): void {
+    if (host.closeUpOn() && follower.held(now())) return void (restTimer = window.setTimeout(rest, 1000));
+    endCloseUp();
+    cursor.leave();
   }
 
   /** The new text, only next to the screen it is on. A question is not the place to act out the change. */
@@ -188,19 +218,86 @@ export function createAgent(host: AgentHost) {
   function update(s: MapStep): void {
     step = s;
     const old = place?.rect;
+    const redrawn = closeUp(s);
     aim(s);
     cursor.correct(say(s, target, place ?? scenery()), typed(s));
-    if (place && (!old || old.x !== place.rect.x || old.y !== place.rect.y)) go(queue.behind);
+    // Drawing anew ends the flight, wherever the pointer was.
+    if (place && (redrawn || !old || old.x !== place.rect.x || old.y !== place.rect.y)) go(queue.behind);
   }
 
   function finish(s: MapStep): void {
     step = s;
+    // Not while the next step waits: that one draws anew in a moment.
+    if (!queue.behind && closeUp(s)) {
+      aim(s);
+      if (place) cursor.goTo(tip(place, s), 0, () => {});
+    }
     const text = result(s);
     const good = s.ok !== false;
     if (good && (s.action === 'edit' || s.action === 'create')) cursor.ripple();
     if (text) cursor.say(text, { tone: good ? 'good' : 'bad' });
     cursor.ring(null);
     cursor.setMood('idle', null, host.camera().z);
+  }
+
+  // ---------- the close-up ----------
+
+  /** Show the edits up to this one, instead of the whole map. True: the map was drawn anew. */
+  function closeUp(s: MapStep): boolean {
+    if (replaying !== null || !isEdit(s)) return false;
+    // The chat first tells only the file, and a moment later the change. Until then it could be any route in it.
+    if (s.phase === 'start' && s.before === undefined && s.after === undefined && !s.id.startsWith('trail-')) return false;
+    const edits = log.upTo(s);
+    if (!follow || dismissed) return false;
+    if (follower.held(now())) {
+      closeUpLater();
+      return false;
+    }
+    return swap(() => host.closeUp(edits));
+  }
+
+  /** The user has the map in hand: catch up as soon as they let go. */
+  function closeUpLater(): void {
+    clearTimeout(lateTimer);
+    lateTimer = window.setTimeout(() => {
+      if (!step || over) return;
+      if (follower.held(now())) return closeUpLater();
+      if (catchUp()) go(false);
+    }, 500);
+  }
+
+  /** Show all edits so far, whatever the cursor is doing. True: the map was drawn anew. */
+  function catchUp(): boolean {
+    if (!work || !step || dismissed || !follow || replaying !== null) return false;
+    if (!swap(() => host.closeUp(log.upTo(work!)))) return false;
+    aimAgain();
+    return true;
+  }
+
+  /** This work is over: the normal map again. */
+  function endCloseUp(): void {
+    over = dismissed = false;
+    clearTimeout(lateTimer);
+    log.finish();
+    host.closeUp(null);
+  }
+
+  /** The map changes under the pointer, but the pointer stays where the user sees it, and flies from there. */
+  function swap(draw: () => boolean): boolean {
+    const [cam, at] = [host.camera(), cursor.at];
+    swapping = true;
+    const drawn = draw();
+    swapping = false;
+    if (!drawn) return false;
+    const c = host.camera();
+    follower.stop();
+    cursor.goTo({ x: (at.x * cam.z + cam.x - c.x) / c.z, y: (at.y * cam.z + cam.y - c.y) / c.z }, 0, () => {});
+    return true;
+  }
+
+  /** The user wants the whole map. */
+  function dismiss(): void {
+    dismissed = true;
   }
 
   /** Work out target and place. A step that is nowhere on the map leaves the cursor where it is. */
@@ -219,7 +316,8 @@ export function createAgent(host: AgentHost) {
   /** Name for the popup when there is nothing to point at. */
   function scenery(): Scenery {
     const node = target.nodes.length === 1 ? host.nodeOf(target.nodes[0]) : undefined;
-    return { node, away: target.nodes.length > 0 };
+    // In a close-up most of the map is out of view, and that is no news.
+    return { node, away: target.nodes.length > 0 && !host.closeUpOn() };
   }
 
   function go(hurry: boolean): void {
@@ -256,7 +354,7 @@ export function createAgent(host: AgentHost) {
       if (box) return { rect: { x: box.x, y: box.y, w: Math.min(box.w, 180), h: 30 }, card: null, exact: false };
     }
     const card = host.cardOf(seen[0])!;
-    const node = seen.length === 1 || t.item !== undefined ? host.nodeOf(seen[0]) : undefined;
+    const node = t.nodes.length === 1 || t.item !== undefined ? host.nodeOf(seen[0]) : undefined;
     const piece = t.item !== undefined && seen[0] === t.nodes[0] && card.node ? measure(card, t.item) : null;
     return { rect: piece ?? card, card, exact: !!piece, node, box: card.members && card.title };
   }
@@ -292,6 +390,8 @@ export function createAgent(host: AgentHost) {
   function tip(p: Place, s: MapStep): Pt {
     const r = workArea(p);
     if (!p.exact && isScreen(p)) return { x: r.x + r.w * 0.62, y: r.y + r.h * (s.action === 'read' ? 0.12 : 0.45) };
+    // Beside the code or the columns, not on them.
+    if (host.closeUpOn() && !p.exact) return { x: r.x + r.w * 0.97, y: r.y + r.h * 0.6 };
     return { x: r.x + r.w * 0.78, y: r.y + r.h * 0.62 };
   }
 
@@ -300,6 +400,13 @@ export function createAgent(host: AgentHost) {
   function framing(p: Place, s: MapStep): Camera | null {
     if (follower.held(now()) || (!follow && replaying === null)) return null;
     const card = p.card ?? p.rect;
+    if (host.closeUpOn()) {
+      // It is large already. Only a close-up that does not fit in the window has to move.
+      const cam = host.camera();
+      const [l, t] = [card.x * cam.z + cam.x, card.y * cam.z + cam.y];
+      const inside = l >= 0 && t >= 0 && l + card.w * cam.z <= size.w && t + card.h * cam.z <= size.h;
+      return inside ? null : cameraFor(cam, size, card, 0);
+    }
     const fits = Math.min((size.w - 80) / card.w, (size.h - 60) / card.h);
     const editing = s.action === 'edit' || s.action === 'create';
     // Close enough to recognise the pieces of a screen; a route or table only has to be readable.
@@ -319,9 +426,15 @@ export function createAgent(host: AgentHost) {
     followBtn.textContent = on ? 'Following AI agent' : 'Follow AI agent';
     followBtn.title = on ? 'The map moves with the AI agent. Click to stop' : 'Move the map with the AI agent';
     followBtn.setAttribute('aria-pressed', String(on));
-    if (!on) follower.stop();
-    if (!turnedOn || !place || !step || !cursor.visible) return;
+    if (!on) {
+      follower.stop();
+      host.closeUp(null); // also when it is not on yet: a scan must not bring it
+    }
+    if (!turnedOn || !step || !cursor.visible) return;
     follower.hold(-Infinity); // asked for: the last drag does not count any more
+    dismissed = false;
+    if (!over) catchUp();
+    if (!place) return;
     go(false);
   }
 
@@ -346,8 +459,10 @@ export function createAgent(host: AgentHost) {
   // ---------- a new drawing ----------
 
   /** After the map was drawn again: other places, maybe other pieces on the screens. */
-  function rendered(): void {
+  function rendered(refit = false): void {
     measured.clear();
+    if (refit) follower.stop(); // it was on its way to a place on the old map
+    if (swapping) return;
     const fresh = popFresh();
     if (!cursor.visible || !step) return;
     cursor.ring(null);
@@ -363,12 +478,17 @@ export function createAgent(host: AgentHost) {
   }
 
   function aimAgain(): void {
-    if (target.nodes.length && step!.file) target = targetOf(host.graph()!, step!);
+    // Also when it was nowhere before: a new table gets its card with this scan.
+    if (step!.file) target = targetOf(host.graph()!, step!);
     const t = target.nodes.length ? target : lastTarget;
     const { item, piece } = t;
     const now = item === undefined ? undefined : host.nodeOf(t.nodes[0])?.wire?.[item];
     // The pieces may have moved: rather the whole card than the wrong button.
     place = placeOf(now && now.kind === piece?.kind && now.label === piece.label ? t : { nodes: t.nodes });
+    // Thinking has no place, and the card of the last edit may be new.
+    if (place || !work || !host.closeUpOn()) return;
+    lastTarget = target = targetOf(host.graph()!, work);
+    place = placeOf(target);
   }
 
   /** Pieces that are new on the screens worked on come in one after the other. Returns the first. */
@@ -404,5 +524,5 @@ export function createAgent(host: AgentHost) {
     go(false);
   }
 
-  return { layers: [cursor.el, followBtn], busy: () => turn, onChat, onActivity, replay, endReplay, hold, sync, rendered };
+  return { layers: [cursor.el, followBtn], busy: () => turn, held: () => follower.held(now()), onChat, onActivity, replay, endReplay, hold, dismiss, closeUpLater, sync, rendered };
 }

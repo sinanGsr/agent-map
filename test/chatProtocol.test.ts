@@ -79,6 +79,25 @@ describe('chat protocol', () => {
     expect(items(end)[0]).toMatchObject({ status: 'done', added: 1, removed: 1, detail: 'a.ts' });
   });
 
+  it('says when a tool is about to run, and passes on a result only when it is clear whose it is', () => {
+    const { p, feed } = setup();
+    p.sent('u1', 'x');
+    const input = { file_path: '/ws/a.ts', old_string: 'a', new_string: 'b' };
+    feed(
+      stream({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 't1', name: 'Edit' } }),
+      stream({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"file_path":"/ws/a.ts"' } }),
+    );
+    expect(feed(call('t1', 'Edit', input))[0]).toEqual({ type: 'toolReady', id: 't1' });
+    feed(ask('r1', 'Edit', input));
+    expect(p.answer('ask-r1', true).slice(0, 2).map((e) => e.type)).toEqual(['toolReady', 'reply']);
+    feed(call('t2', 'Edit', input));
+    const both = feed({ type: 'user', tool_use_result: { x: 1 }, message: { content: [{ type: 'tool_result', tool_use_id: 't1' }, { type: 'tool_result', tool_use_id: 't2' }] } });
+    const ends = (evs: ProtocolEvent[]) => evs.flatMap((e) => (e.type === 'toolEnd' ? [e] : []));
+    expect(ends(both).map((e) => e.result)).toEqual([undefined, undefined]);
+    feed(call('t3', 'Edit', input));
+    expect(ends(feed(done('t3', { x: 1 })))[0]).toMatchObject({ ok: true, input, result: { x: 1 } });
+  });
+
   it('does not repeat the start of a read', () => {
     const { p, feed } = setup();
     p.sent('u1', 'x');
@@ -148,7 +167,7 @@ describe('chat protocol', () => {
     const input = { questions: [{ question: 'Color?', options: [{ label: 'Red' }, { label: 'Blue' }] }] };
     expect(items(feed(call('t1', 'AskUserQuestion', input)))).toEqual([]);
     expect(items(feed(ask('r1', 'AskUserQuestion', input)))[0]).toMatchObject({ questions: [{ question: 'Color?' }] });
-    expect(p.answer('ask-r1', true, { 'Color?': 'Blue' })[0]).toMatchObject({
+    expect(p.answer('ask-r1', true, { 'Color?': 'Blue' }).find((e) => e.type === 'reply')).toMatchObject({
       message: { response: { response: { updatedInput: { ...input, answers: { 'Color?': 'Blue' } } } } },
     });
   });

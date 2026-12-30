@@ -50,8 +50,12 @@ You type, *your own* Claude Code does the work, and the map shows where.
 1. Click into the box at the bottom right and write what you want, for example: *Add a cancel button to the bookings screen*.
 2. Press **Enter**. The first time, a window names the folders Claude Code may work in. Click **Start Claude Code**.
 3. Watch the **AI agent** cursor. It moves to the screen, route or table Claude is working on, down to the button or field when that is clear from the code.
-4. When the cursor turns yellow and says **Needs your OK**, look at the change in the chat and click **Allow** or **Deny**. If the map is hidden, a message tells you, and **Claude needs your OK** in the status bar brings you there.
-5. When it says **Done**, the screen on the map already shows the change.
+4. When Claude changes code, the map zooms in on that: the screen, and above it the routes and tables it is connected to, with what changed in them. Your map comes back when the work is done, or at once with **Show whole map** (Esc).
+5. When the cursor turns yellow and says **Needs your OK**, look at the change in the chat and click **Allow** or **Deny**. If the map is hidden, a message tells you, and **Claude needs your OK** in the status bar brings you there.
+6. When it says **Done**, the screen on the map already shows the change.
+7. Above the text box is a list of the files that changed. Click one to see the change in code, in the place of the map. The tick keeps it, the cross puts the file back as it was, with **Undo** if that was a mistake.
+
+The list holds what Claude edited in this chat. Files changed by a command that Claude ran are not in it, and reloading the window empties it: the changes themselves stay in your files.
 
 ![The AI agent cursor on the new "Cancel booking" button](docs/cursor.png)
 

@@ -1,16 +1,22 @@
 // The flow map webview: state, drawing and input. Cards are plain DOM (crisp text, VS Code theming,
 // keyboard access), lines are one SVG behind them. Nothing runs while nothing changes.
 import type { FlowEdge, FlowFromWebview, FlowGraph, FlowNode, FlowToWebview, Lane } from '../../src/shared/flow';
+import type { ChangedFile } from '../../src/shared/chat';
 import type { FileState } from '../../src/shared/messages';
 import { activityUpTo } from '../replay';
 import { createAgent } from './agent';
+import type { MapStep } from './agentQueue';
 import { nodesTouched, sharedBy } from './agentTarget';
 import { asStep } from './agentTrail';
 import { createBigMap } from './bigMap';
 import { createChat, type ChatSaved } from './chat';
+import { closeUpOf, type CloseUp } from './closeup';
+import { closeBody, closeSize } from './closeupCards';
+import { arrive, fadeIn, onScreen, sameCloseUp } from './closeupMotion';
 import { fill, h, type Child } from './dom';
 import { affected, impactOf, nodesOfFile, type Impact } from './impact';
 import { preview, thumbnail } from './preview';
+import { createReview } from './review';
 import { curves, FOLD_ABOVE, layout, mainLines, pathThrough, SHOWN_COLUMNS, subgraph, type Box, type Card, type Curve, type Scene } from './layout';
 import { sameDrawing, sameNode, samePlaces } from './sameDrawing';
 import { BIG_ABOVE, isBig, lineStyle, type Level } from './visible';
@@ -57,6 +63,9 @@ const view = h('main', { id: 'view' });
 const world = h('div', { id: 'world' });
 const player = h('div', { id: 'player' });
 const details = h('aside', { id: 'details', hidden: true, 'aria-label': 'Details' });
+/** While the close-up is on: what it shows, and the way back. */
+const closeWhat = h('span', { class: 'what' });
+const closeBar = h('div', { id: 'closebar', hidden: true }, closeWhat, h('button', { title: 'Back to the whole map until this work is done (Esc)', onclick: () => leaveCloseUp() }, 'Show whole map'));
 const status = h('footer', { id: 'status', role: 'status' });
 const nothing = h('div', { id: 'nothing', hidden: true });
 const SHORTCUTS: [string, string][] = [
@@ -76,20 +85,37 @@ const mainGroup = svg('g', { class: 'mains' });
 const detailGroup = svg('g', { class: 'details' });
 /** Lit lines get a layer of their own: their moving dashes must not repaint the thousand lines behind them. */
 const litLines = svg('svg', { id: 'lit' }) as SVGSVGElement;
-view.append(world, nothing, player, help, h('div', { id: 'zoom' },
+view.append(world, nothing, closeBar, player, help, h('div', { id: 'zoom' },
   h('button', { title: 'Zoom out', 'aria-label': 'Zoom out', onclick: () => zoomBy(1 / 1.3) }, '−'),
   h('button', { title: 'Zoom in', 'aria-label': 'Zoom in', onclick: () => zoomBy(1.3) }, '+'),
   h('button', { title: 'Back to the first view (R)', onclick: () => reset() }, 'Reset view'), helpBtn));
 const chat = createChat({
   post: (m) => vscode.postMessage(m),
   open: (file) => vscode.postMessage({ type: 'open', file, line: 1 }),
+  review: (id) => review.open(id),
   saved: vscode.getState()?.chat ?? {},
   save: (state) => vscode.setState({ ...vscode.getState(), chat: state }),
 });
+/** Files Claude changed that wait for keep or discard. */
+let changed: ChangedFile[] = [];
+let working = false;
+const review = createReview({
+  show(id) {
+    // The map stays as it is underneath, but nobody sees it: do not paint it, and keep the Tab key out.
+    view.classList.toggle('covered', !!id);
+    chat.showing(id);
+    vscode.postMessage({ type: 'chatChangeShow', id });
+  },
+  keep: (ids) => vscode.postMessage({ type: 'chatChangeKeep', ids }),
+  discard: (ids) => vscode.postMessage({ type: 'chatChangeDiscard', ids }),
+  open: (file, line) => vscode.postMessage({ type: 'open', file, line }),
+});
+// Beside the map, not in it: the map takes every wheel and drag for itself.
+review.el.style.gridArea = '2 / 1';
 document.getElementById('app')!.append(
   h('header', { id: 'bar' }, crumbs, h('div', { id: 'find' }, search, results), allBtn, linesBtn, navBtn,
     h('button', { onclick: () => vscode.postMessage({ type: 'linkFolder' }), title: 'Backend or frontend in another folder? Add it to the map' }, 'Add folder'), aiBtn, chat.opener),
-  view, details, status, chat.el, chat.drop,
+  view, review.el, details, status, chat.el, chat.drop,
 );
 
 // ---------- state ----------
@@ -110,6 +136,14 @@ let playTimer: number | undefined;
 type ImpactOf = { kind: 'node'; id: string } | { kind: 'file'; file: string } | { kind: 'changes' };
 let impactFor: ImpactOf | null = null;
 let impact: Impact | null = null;
+/** While Claude changes code: only the cards it is about, large (closeup.ts). Everything else about the map stays as it was. */
+let closeup: CloseUp | null = null;
+/** The edits it is made of. Kept apart: a file may get its card only with the next scan. */
+let closeWork: MapStep[] = [];
+/** Where the user had put the map before (null: nowhere, it was as fitted). */
+let mapBefore: { camera: typeof camera | null; w: number; h: number } | null = null;
+/** Tables changed in this prompt. The recording knows only files, and those give a table no color. */
+let tableStates = new Map<string, FileState>();
 let busy: string | null = null;
 let failed = false;
 
@@ -150,7 +184,9 @@ const agent = createAgent({
   cardOf: (id) => cardOf(id),
   cardEl: (id) => big.element(id),
   camera: () => camera,
-  setCamera: (c) => { camera = c; move(); },
+  setCamera: (c) => { camera = c; move(false); },
+  closeUp: showWork,
+  closeUpOn: () => !!closeup,
   live: () => { pause(); replayAt = null; drawActivity(); },
   follow: saved.follow ?? true,
   saveFollow: (follow) => vscode.setState({ ...vscode.getState(), follow }),
@@ -187,10 +223,12 @@ function renderSoon(): void {
   requestAnimationFrame(() => (renderTimer = window.setTimeout(() => render(true))));
 }
 
-function render(refit: boolean): void {
+/** `at`: with `refit`, put the map there instead of fitting it. */
+function render(refit: boolean, at?: typeof camera | null): void {
   if (!graph) return;
   clearTimeout(renderTimer);
   drawNothing();
+  view.classList.toggle('closeup', !!closeup);
   nodesById = new Map(graph.nodes.map((n) => [n.id, n]));
   if (focus) {
     const ids = new Set(graph.nodes.map((n) => n.id));
@@ -198,12 +236,12 @@ function render(refit: boolean): void {
     if (seeds.length) focus = { ...focus, seeds };
     else focus = null; // its code is gone
   }
-  shown = !focus ? graph : focus.only ? exactly(graph, focus.seeds) : subgraph(graph, focus.seeds);
-  const fold = !showAll && shown.nodes.length > FOLD_ABOVE;
+  shown = closeup ? exactly(graph, closeup.ids) : !focus ? graph : focus.only ? exactly(graph, focus.seeds) : subgraph(graph, focus.seeds);
+  const fold = !closeup && !showAll && shown.nodes.length > FOLD_ABOVE;
   // Between whole boxes, screen links say little and cover everything.
   if (!showNav || fold) shown = { ...shown, edges: shown.edges.filter((e) => e.kind !== 'nav') };
   laidOutFor = { w: view.clientWidth, h: view.clientHeight };
-  scene = layout(shown, { fold, merge: !focus, keepEmpty: !focus, view: laidOutFor });
+  scene = layout(shown, { fold, merge: !focus && !closeup, keepEmpty: !focus && !closeup, view: laidOutFor, size: closeup ? (n) => closeSize(n, closeup!.edits.get(n.id)) : undefined });
   const before = cardsById;
   cardsById = new Map(scene.cards.map((c) => [c.id, c]));
   const isLarge = !fold && isBig(scene.cards.length, scene.links.length);
@@ -262,10 +300,10 @@ function render(refit: boolean): void {
   highlight(selected);
   drawDetails();
   drawBar(fold);
-  if (refit) fit();
+  if (refit) fit(at);
   if (isLarge) big.open(scene);
   if (kept.includes(focused as HTMLElement)) (focused as HTMLElement).focus({ preventScroll: true });
-  agent.rendered();
+  agent.rendered(refit);
 }
 
 function buildBox(b: Box): HTMLElement {
@@ -330,14 +368,23 @@ function button(cls: string, label: string, act: () => void, ...children: Child[
 
 function nodeCard(n: FlowNode): HTMLElement {
   const title = `${n.method ? n.method + ' ' : ''}${n.label}${n.sub ? `\n${n.sub}` : ''}`;
+  const edit = closeup?.edits.get(n.id);
   const body: Child[] =
-    n.lane === 'fe'
-      ? [h('b', {}, n.label), h('small', {}, n.sub), preview(n)]
+    edit && n.lane !== 'fe'
+      ? closeBody(n, edit)
+      : n.lane === 'fe'
+      ? [h('b', {}, n.label), h('small', {}, n.sub), preview(n, !!edit)]
       : n.lane === 'db'
         ? [h('b', {}, n.label), columnList(n)]
         : [n.method ? h('em', { class: `m ${n.method}` }, n.method) : h('em', { class: 'm EXT' }, 'EXT'), h('b', {}, n.label)];
-  const el = button(`card ${n.lane} ${n.kind}`, title, () => select(n.id), ...body);
-  el.title = title;
+  // The close-up is about the change, so a click shows it. Once it is kept, the card is a card again.
+  const act = () => {
+    const waits = edit && changed.find((f) => f.file === edit.file);
+    if (waits) review.open(waits.id);
+    else select(n.id);
+  };
+  const el = button(`card ${n.lane} ${n.kind}${edit ? ' close' : ''}`, title, act, ...body);
+  el.title = edit ? `${title}\nClick to see the change in code` : title;
   el.addEventListener('dblclick', () => setFocus({ seeds: [n.id], title: n.label }));
   return el;
 }
@@ -437,7 +484,7 @@ function drawLines(isLarge: boolean): void {
 
 /** Only the main lines at this zoom? */
 function simple(): boolean {
-  return hasMain && !allLines && camera.z < Math.min(1.6, fitZoom * 1.4);
+  return hasMain && !closeup && !allLines && camera.z < Math.min(1.6, fitZoom * 1.4);
 }
 
 /** Zoomed out: main lines. Zoomed in: every line. Hovering a card shows its own lines at any zoom. */
@@ -481,7 +528,8 @@ function hover(id: string | null): void {
 
 /** Light up the whole path through one card, from table to screen, and dim the rest. */
 function highlight(id: string | null): void {
-  const on = id && shown ? lit(id) : impact ? impactLit(impact) : null;
+  // In a close-up everything is part of the story, so every line is lit.
+  const on = id && shown ? lit(id) : impact ? impactLit(impact) : closeup ? { path: new Set(closeup.ids), context: new Set<string>() } : null;
   litPath = on && { ...on, id: id ?? '' };
   clearTimeout(hoverTimer);
   view.classList.toggle('dimmed', !!on);
@@ -546,6 +594,12 @@ function lit(id: string): { path: Set<string>; context: Set<string> } {
 // ---------- bar, details, status ----------
 
 function drawBar(folded: boolean): void {
+  closeBar.hidden = !closeup;
+  if (closeup) {
+    const names = closeup.changed.map((id) => nodeOf(id)).filter((n) => !!n).map((n) => (n.method ? `${n.method} ${n.label}` : n.label));
+    fill(closeWhat, h('b', {}, 'Claude is changing '), names.join(' → '), closeup.more > 0 && h('small', {}, ` +${closeup.more} more connected`));
+    closeWhat.title = names.join(' → ');
+  }
   fill(crumbs,
     focus ? h('button', { class: 'crumb', onclick: () => setFocus(null) }, 'All') : h('strong', {}, 'All'),
     focus && h('span', {}, '›'), focus && h('strong', {}, focus.title),
@@ -579,6 +633,9 @@ function drawStatus(): void {
   );
 }
 
+/** Waiting changes in the code of a card. More than a few would push everything else out of the panel. */
+const changesOf = (n: FlowNode) => changed.filter((f) => f.file && (f.file === n.file || nodesTouched(graph!, f.file).includes(n.id))).slice(0, 3);
+
 function drawDetails(): void {
   const n = selected ? nodeOf(selected) : undefined;
   details.hidden = !n && !impact;
@@ -603,6 +660,7 @@ function drawDetails(): void {
     h('h3', {}, n.method ? h('em', { class: `m ${n.method}` }, n.method) : null, n.label),
     n.file ? h('button', { class: 'src', onclick: () => vscode.postMessage({ type: 'open', file: n.file, line: n.line }) }, `${n.file}:${n.line}`) : null,
     n.kind === 'missing' && h('p', {}, 'The frontend calls this, but no route for it was found. Add the backend folder, or let your AI find it.'),
+    ...changesOf(n).map((f) => h('button', { class: 'wide', title: f.name, onclick: () => review.open(f.id) }, `Show the change in ${fileName(f.name)}`)),
     h('button', { class: 'wide', onclick: () => setFocus({ seeds: [n.id], title: n.label }) }, 'Show only this flow'),
     n.kind !== 'external' && n.lane !== 'fe' && h('button', { class: 'wide', onclick: () => showImpact({ kind: 'node', id: n.id }) }, 'What breaks if I change this?'),
     n.lane === 'fe' && h('button', { class: 'wide', onclick: () => showImpact({ kind: 'file', file: n.file }) }, 'What breaks if I change this?'),
@@ -630,7 +688,19 @@ function drawActivity(): void {
       if (!prev || STATE_RANK[s] > STATE_RANK[prev]) state.set(id, s);
     }
   }
+  // Tables get no color from a file, but in the close-up it is known which one is meant.
+  if (replayAt === null) for (const [id, s] of tableStates) state.set(id, s);
   const now = new Set(current ? nodesTouched(graph!, current) : []);
+  if (closeup) {
+    // Here it is known which route of a file was changed: its neighbours are not marked with it.
+    for (const id of closeup.ids) {
+      const edit = closeup.edits.get(id);
+      if (edit && (!state.has(id) || state.get(id) === 'read')) state.set(id, edit.action === 'create' ? 'created' : 'edited');
+      if (edit) continue;
+      now.delete(id);
+      if (state.get(id) !== 'read') state.delete(id);
+    }
+  }
   const old = marks;
   marks = new Map();
   // For a file, the nodes running its code are affected; only a clicked node is itself the thing to change.
@@ -697,6 +767,7 @@ const playBtn = h('button', { class: 'play', title: 'Replay (Space)', onclick: (
 const scrub = h('input', { type: 'range', min: 0, max: 0, 'aria-label': 'Step' });
 const caption = h('span', { class: 'caption' });
 scrub.addEventListener('input', () => {
+  leaveCloseUp();
   pause();
   const v = Number(scrub.value);
   replayAt = v >= activity.trail.length ? null : v;
@@ -715,6 +786,7 @@ function play(): void {
     pause();
     return drawActivity();
   }
+  leaveCloseUp();
   if (impactFor) showImpact(null); // two stories in one picture confuse
   if (selected) select(null);
   if (replayAt === null || replayAt >= total) replayAt = 0;
@@ -744,6 +816,7 @@ const changedFiles = () => Object.keys(activity.files).filter((f) => activity.fi
 
 function showImpact(next: ImpactOf | null): void {
   if (next) {
+    leaveCloseUp();
     pause();
     replayAt = null;
   }
@@ -809,6 +882,62 @@ function showOnMap(id: string): void {
   big.element(card.id)?.animate([{ outline: '3px solid var(--impact)', outlineOffset: '3px' }, { outline: '3px solid transparent', outlineOffset: '10px' }], { duration: 900 });
 }
 
+// ---------- close-up ----------
+
+/** Claude is changing something: show that, large. The agent decides when; null: the work is over. */
+function showWork(work: MapStep[] | null): boolean {
+  closeWork = work ?? [];
+  if (!work) return turnTo(null);
+  return lookingElsewhere() ? false : turnTo(graph && closeUpOf(graph, work));
+}
+
+/** With the details panel, which comes and goes with a click. */
+const mapWidth = () => view.clientWidth + details.offsetWidth;
+
+/** The user opened something on the map or is replaying: that is not taken away from them. */
+const lookingElsewhere = () => !!selected || !!impactFor || replayAt !== null;
+
+/** Enter, change or leave the close-up. True: the map was drawn anew. */
+function turnTo(next: CloseUp | null): boolean {
+  if (sameCloseUp(closeup, next)) return false;
+  const [cards, cam] = [cardsByNode, { ...camera }];
+  const before = (id: string) => (cards.has(id) ? onScreen(cards.get(id)!, cam) : undefined);
+  if (!closeup) mapBefore = { camera: byUser, w: mapWidth(), h: view.clientHeight };
+  closeup = next;
+  for (const n of next ? graph!.nodes : []) {
+    const edit = n.lane === 'db' && next!.edits.get(n.id);
+    // Only once it is done: it may still be denied.
+    if (edit && edit.phase === 'end') tableStates.set(n.id, edit.action === 'create' ? 'created' : 'edited');
+  }
+  if (next) {
+    render(true);
+    arrive(scene!.cards, cardEls, before, camera, [lines, litLines]);
+  } else {
+    const was = mapBefore;
+    mapBefore = null;
+    // In a window of another size the old position means nothing.
+    render(true, was && was.w === mapWidth() && was.h === view.clientHeight ? was.camera : null);
+    if (selected) reveal(selected);
+    fadeIn(world);
+  }
+  return true;
+}
+
+/** The user wants the whole map back, and keeps it while this work goes on. */
+function leaveCloseUp(): void {
+  if (!closeup) return;
+  agent.dismiss();
+  showWork(null);
+}
+
+/** The same, when the map is drawn anew anyway. */
+function dropCloseUp(): void {
+  if (!closeup) return;
+  agent.dismiss();
+  closeup = mapBefore = null;
+  closeWork = [];
+}
+
 // ---------- actions ----------
 
 function select(id: string | null): void {
@@ -840,6 +969,7 @@ function reveal(id: string): void {
 
 function setFocus(next: Focus | null): void {
   agent.hold();
+  dropCloseUp();
   focus = next;
   selected = next?.seeds.length === 1 ? next.seeds[0] : null;
   save();
@@ -849,6 +979,7 @@ function setFocus(next: Focus | null): void {
 /** Exactly what the map looked like when it was first opened. */
 function reset(): void {
   agent.hold();
+  dropCloseUp();
   pause();
   replayAt = null;
   impactFor = impact = null;
@@ -864,6 +995,7 @@ function reset(): void {
 }
 
 function toggleAll(): void {
+  dropCloseUp();
   showAll = !showAll;
   save();
   renderSoon();
@@ -873,6 +1005,8 @@ function toggleAll(): void {
 
 /** Where fit() put the camera: tells whether the user (or the agent) has moved the map since. */
 let fitted: typeof camera | null = null;
+/** Where the user moved the map to, since it was fitted. What the agent did to it does not count. */
+let byUser: typeof camera | null = null;
 
 let frame = 0;
 /** Input can arrive several times per frame; the map moves once. */
@@ -898,7 +1032,8 @@ let settleTimer: number | undefined;
  * While the camera moves, the browser slides and scales the picture it already has (will-change).
  * When it rests, the map is painted once more, sharp at the new size.
  */
-function move(): void {
+function move(user = true): void {
+  if (user) byUser = { ...camera };
   slid = pointer;
   const ratio = camera.z / paintedAt;
   // A long zoom: repaint on the way, or it gets blurry (in) or needs too much memory (out).
@@ -919,15 +1054,34 @@ function move(): void {
   apply();
 }
 
-function fit(): void {
+function fit(at?: typeof camera | null): void {
   if (!scene) return;
   const w = view.clientWidth;
   const hgt = view.clientHeight;
   // Never so small that nothing can be read: rather start at the top and let the user scroll.
-  const z = Math.max(0.3, Math.min(1.15, (w - 48) / scene.w, (hgt - 56) / scene.h));
+  if (closeup) return fitCloseUp(scene, w, hgt);
+  const [least, most, edge] = [0.3, 1.15, 56];
+  const z = Math.max(least, Math.min(most, (w - 48) / scene.w, (hgt - edge) / scene.h));
   fitZoom = z;
   // Rows are centered, so on a map wider than the view the middle has cards and the left corner may not.
   camera = { z, x: (w - scene.w * z) / 2, y: Math.max(30, (hgt - scene.h * z) / 2) };
+  fitted = { ...camera };
+  byUser = at ?? null;
+  if (at) camera = { ...at };
+  apply();
+}
+
+/** Large enough to read. If not all of it fits then, what is being changed right now is in the middle. */
+function fitCloseUp(s: Scene, w: number, hgt: number): void {
+  // Room for the title above and the player below.
+  const [top, bottom, side] = [52, 50, 16];
+  const z = Math.max(0.85, Math.min(1.8, (w - 2 * side) / s.w, (hgt - top - bottom) / s.h));
+  const age = (id: string) => closeWork.indexOf(closeup!.edits.get(id)!);
+  const newest = cardOf([...closeup!.changed].sort((a, b) => age(b) - age(a))[0]) ?? s;
+  const along = (size: number, from: number, to: number, middle: number) =>
+    size * z <= to - from ? (from + to - size * z) / 2 : Math.max(to - size * z, Math.min(from, (from + to) / 2 - middle * z));
+  camera = { z, x: along(s.w, side, w - side, newest.x + newest.w / 2), y: along(s.h, top, hgt - bottom, newest.y + newest.h / 2) };
+  fitZoom = z;
   fitted = { ...camera };
   apply();
 }
@@ -1001,12 +1155,17 @@ window.addEventListener('pointerup', (e) => {
 window.addEventListener('keydown', (e) => {
   // Typing in the chat must not zoom, replay or reset the map.
   if (e.target === search || chat.el.contains(e.target as Node)) return;
+  if (review.isOpen()) {
+    if (e.key === 'Escape' && !e.defaultPrevented) review.close();
+    return; // the map is not to be seen
+  }
   if (e.key === 'Escape' && !help.hidden) return toggleHelp(false);
   if (e.key === '?') return toggleHelp();
   if (e.key === ' ' && !(e.target as Element).closest?.('button, [role=button], input')) {
     e.preventDefault();
     play();
-  } else if (e.key === 'Escape') impactFor && !focus?.only ? showImpact(null) : selected && !(focus?.seeds.length === 1) ? select(null) : focus && setFocus(null);
+  } else if (e.key === 'Escape' && closeup && !selected) leaveCloseUp();
+  else if (e.key === 'Escape') impactFor && !focus?.only ? showImpact(null) : selected && !(focus?.seeds.length === 1) ? select(null) : focus && setFocus(null);
   else if (e.key === 'f' && !e.metaKey && !e.ctrlKey) {
     agent.hold();
     fit();
@@ -1070,7 +1229,12 @@ window.addEventListener('message', (event: MessageEvent<FlowToWebview>) => {
       failed = false;
       aiLinks = msg.aiLinks;
       // Most edits change nothing that is drawn: then keep the drawing (and the user's hover) as it is.
-      if (old && sameDrawing(old, graph)) {
+      // New code may have got its card only now, or a missing route became a real one.
+      const next = closeWork.length ? closeUpOf(graph, closeWork) : null;
+      const changes = !sameCloseUp(closeup, next);
+      if (changes && agent.held()) agent.closeUpLater();
+      if (changes && !agent.held() && !lookingElsewhere()) turnTo(next);
+      else if (old && sameDrawing(old, graph)) {
         const moved = !samePlaces(old, graph);
         nodesById = new Map(graph.nodes.map((n) => [n.id, n]));
         drawNothing(); // its text also counts files
@@ -1079,12 +1243,13 @@ window.addEventListener('message', (event: MessageEvent<FlowToWebview>) => {
           drawDetails();
           agent.rendered();
         }
-      } else render(first);
+      } else render(first || (!!closeup && !agent.held()));
       break;
     }
     case 'activity': {
       // Another prompt was picked, or a new one began: the old replay position means nothing there.
       if (msg.label !== activity.label || msg.trail[0]?.path !== activity.trail[0]?.path) {
+        if (msg.label !== activity.label) tableStates = new Map();
         pause();
         replayAt = null;
       }
@@ -1111,7 +1276,16 @@ window.addEventListener('message', (event: MessageEvent<FlowToWebview>) => {
       aiBtn.disabled = !!busy;
       drawStatus();
       break;
+    case 'chatChangeText':
+      review.text(msg.text);
+      break;
     default: // everything else is about the chat
+      if (msg.type === 'chatChanges') {
+        changed = msg.files;
+        if (selected) drawDetails();
+      }
+      if (msg.type === 'chat' || msg.type === 'chatStatus') working = msg.status.busy;
+      if (msg.type === 'chatChanges' || msg.type === 'chat' || msg.type === 'chatStatus') review.files(changed, working);
       chat.onMessage(msg);
       agent.onChat(msg);
       break;
@@ -1145,7 +1319,7 @@ window.addEventListener('resize', () => {
   resized();
 });
 new ResizeObserver(() => {
-  const next = `${view.clientWidth + details.offsetWidth} ${view.clientHeight}`;
+  const next = `${mapWidth()} ${view.clientHeight}`;
   if (next === room) return;
   room = next;
   resized();

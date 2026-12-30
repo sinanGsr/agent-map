@@ -21,6 +21,9 @@ export interface ChatList {
 export interface ListHost {
   post(msg: ChatFromWebview): void;
   open(file: string): void;
+  /** The id of the change of this file, while it waits for keep or discard. */
+  pending(file: string): string | undefined;
+  review(id: string): void;
   /** For screen readers. */
   announce(text: string): void;
   /** Items were added, removed or answered. */
@@ -160,7 +163,7 @@ export function createList(host: ListHost): ChatList {
         return { item, key, md, el: h('div', { class: 'c-item c-far', style: `--tall: ${tallness(item.text)}px` }, h('i', { class: 'c-dot' }), md.el) };
       }
       case 'tool':
-        return { item, key, el: toolRow(item, host.open) };
+        return { item, key, el: toolRow(item, host) };
       case 'permission': {
         if (item.status !== 'waiting') return { item, key, el: h('div', { class: 'c-item' }, answeredLine(item, picked.get(item.id))) };
         const card = permissionCard(item, (allow, answers) => {
@@ -217,18 +220,33 @@ const isWaiting = (item: ChatItem) => item.kind === 'permission' && item.status 
 const tallness = (text: string) => 20 * Math.ceil(text.length / 45);
 
 const STATUS_NAMES = { running: 'running', done: 'done', failed: 'failed' };
-function toolRow(t: Extract<ChatItem, { kind: 'tool' }>, open: (file: string) => void): HTMLElement {
-  const file = t.file;
+/** Tools whose entry is about a change, so a click on it shows the change. */
+const CHANGES = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
+function toolRow(t: Extract<ChatItem, { kind: 'tool' }>, host: ListHost): HTMLElement {
   return h('div', { class: 'c-item c-far' },
     h('div', { class: 'c-row' },
       h('i', { class: `c-dot ${t.status}` }),
       h('b', {}, t.tool),
       h('span', { class: 'c-sr' }, STATUS_NAMES[t.status]),
-      file
-        ? h('button', { type: 'button', class: 'c-detail c-file', title: `Open ${t.detail}`, onclick: () => open(file) }, t.detail)
+      t.file
+        ? fileButton(t, t.file, host)
         : h('span', { class: 'c-detail', title: t.detail }, t.detail),
       !!(t.added || t.removed) && h('span', { class: 'c-count' },
         h('span', { class: 'add', 'aria-label': `${t.added ?? 0} lines added` }, `+${t.added ?? 0}`), ' ',
         h('span', { class: 'del', 'aria-label': `${t.removed ?? 0} lines removed` }, `−${t.removed ?? 0}`))),
     t.status === 'failed' && t.error && h('div', { class: 'c-error' }, t.error));
+}
+
+/** Opens the change while the file waits for keep or discard, and the file itself before and after that. */
+function fileButton(t: Extract<ChatItem, { kind: 'tool' }>, file: string, host: ListHost): HTMLElement {
+  const change = () => (CHANGES.has(t.tool) ? host.pending(file) : undefined);
+  // Asked at the last moment: this row is not drawn again when the file is kept.
+  const name = () => (button.title = change() ? 'Show the change' : `Open ${t.detail}`);
+  const button = h('button', { type: 'button', class: 'c-detail c-file', onpointerenter: name, onfocus: name, onclick: () => {
+    const id = change();
+    if (id) host.review(id);
+    else host.open(file);
+  } }, t.detail);
+  name();
+  return button;
 }

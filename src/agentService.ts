@@ -3,7 +3,7 @@
 // Lives from activation until VS Code closes; the map panel and the sidebar only read from it.
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { ChangeSetStore, summarize, type ChangeSet } from './model/changeSets';
+import { ChangeSetStore, STALE_MS, summarize, type ChangeSet } from './model/changeSets';
 import { parseEventLine, toProjectRelative, toWorkspaceRelative, type AgentEvent } from './model/events';
 import { isExcluded } from './model/exclude';
 import { realPath } from './chat/editorLink';
@@ -37,6 +37,7 @@ export class AgentService implements vscode.Disposable {
   private selectedId: string | null = null;
   private readonly pendingFs: { kind: FsKind; path: string; at: number }[] = [];
   private disposed = false;
+  private staleTimer: ReturnType<typeof setTimeout> | undefined;
   private fsTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly userSaves = new Map<string, number>();
   private readonly disposables: vscode.Disposable[] = [];
@@ -70,6 +71,7 @@ export class AgentService implements vscode.Disposable {
         if (e.affectsConfiguration('agentMap.recordClaude')) void this.chooseSource();
       }),
       this.setsChanged,
+      this.setsChanged.event(() => this.watchForSilence()),
       this.hiddenChanged,
       vscode.workspace.onDidSaveTextDocument((doc) => {
         const rel = this.rel(doc.uri);
@@ -141,6 +143,14 @@ export class AgentService implements vscode.Disposable {
     // Picking the newest means "follow along" again, so the floor keeps up with new prompts.
     this.selectedId = id === this.store.newest()?.id ? null : id;
     this.setsChanged.fire();
+  }
+
+  /** A closed terminal says nothing any more. Tell the views when that counts as finished, or the map waits forever. */
+  private watchForSilence(): void {
+    clearTimeout(this.staleTimer);
+    const set = this.selected();
+    if (!set || !this.isRunning(set)) return;
+    this.staleTimer = setTimeout(() => this.setsChanged.fire(), set.lastActivity + STALE_MS - Date.now() + 1000);
   }
 
   isRunning(set: ChangeSet): boolean {
@@ -230,6 +240,7 @@ export class AgentService implements vscode.Disposable {
     this.disposed = true;
     this.source?.follower?.dispose();
     if (this.fsTimer) clearTimeout(this.fsTimer);
+    clearTimeout(this.staleTimer);
     this.disposables.forEach((d) => d.dispose());
   }
 }

@@ -42,6 +42,7 @@ small { color: var(--dim); font-size: 11px; }
 /* map */
 #view { grid-area: 2 / 1; position: relative; overflow: hidden; cursor: grab; touch-action: none; }
 #view.dragging { cursor: grabbing; }
+#view.covered { visibility: hidden; }
 #world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
 #world > * { position: absolute; }
 #world.moving { will-change: transform; }

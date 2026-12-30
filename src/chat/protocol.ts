@@ -21,7 +21,10 @@ export type ProtocolEvent =
   | { type: 'turnStart'; prompt: string }
   | { type: 'turnEnd' }
   | { type: 'toolStart'; id: string; tool: string; abs?: string }
-  | { type: 'toolEnd'; id: string; tool: string; abs?: string; ok: boolean; existed?: boolean; added: number; removed: number };
+  /** The tool runs any moment now: its call is complete, or the user has just allowed it. */
+  | { type: 'toolReady'; id: string }
+  /** `result`: Claude Code's structured result, only when it is clear that it belongs to this tool. */
+  | { type: 'toolEnd'; id: string; tool: string; abs?: string; ok: boolean; existed?: boolean; added: number; removed: number; input: Json; result?: unknown };
 
 type ToolItem = Extract<ChatItem, { kind: 'tool' }>;
 type TextItem = Extract<ChatItem, { kind: 'assistant' }>;
@@ -113,6 +116,7 @@ export class Protocol {
     const [requestId, w] = found;
     const ok = allow && (!w.item.questions || !!answers);
     if (!ok && w.toolId) this.denied.add(w.toolId);
+    if (ok && w.toolId && this.tools.has(w.toolId)) this.push({ type: 'toolReady', id: w.toolId }); // before the reply: after it, the tool runs
     const response = ok
       ? { behavior: 'allow', updatedInput: w.item.questions ? { ...w.input, answers } : w.input }
       : { behavior: 'deny', message: 'The user denied this.' };
@@ -347,6 +351,7 @@ export class Protocol {
     }
     t.input = input;
     t.complete = complete;
+    if (!isNew) this.push({ type: 'toolReady', id });
     if (isSilent(name)) return;
 
     if (!parent && isNew) {
@@ -367,7 +372,7 @@ export class Protocol {
     if (!t) return;
     const ok = r.is_error !== true;
     const facts = ok ? resultFacts(t.name, t.input, details) : { added: 0, removed: 0 };
-    this.finish(t, ok, facts, ok ? undefined : this.errorText(t, r));
+    this.finish(t, ok, facts, ok ? undefined : this.errorText(t, r), details);
     if (this.inTurn) this.think();
   }
 
@@ -378,7 +383,7 @@ export class Protocol {
     return text.replace(/<\/?tool_use_error>/g, '').trim().slice(0, ERROR_MAX) || 'Failed';
   }
 
-  private finish(t: Tool, ok: boolean, facts: ReturnType<typeof resultFacts>, error?: string): void {
+  private finish(t: Tool, ok: boolean, facts: ReturnType<typeof resultFacts>, error?: string, result?: unknown): void {
     this.tools.delete(t.id);
     const { added, removed, line } = facts;
     const existed = facts.created === undefined ? t.existed : !facts.created;
@@ -388,7 +393,7 @@ export class Protocol {
       const { before: _before, after: _after, ...step } = t.step;
       this.step({ ...step, phase: 'end', action: actionOf(t.name, existed), ...(line ? { line } : {}), ...counts, ok });
     }
-    this.push({ type: 'toolEnd', id: t.id, tool: t.name, abs: t.abs, ok, existed, added, removed });
+    this.push({ type: 'toolEnd', id: t.id, tool: t.name, abs: t.abs, ok, existed, added, removed, input: t.input, result });
   }
 
   // --- permissions ---

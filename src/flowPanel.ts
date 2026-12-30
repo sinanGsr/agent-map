@@ -226,7 +226,7 @@ export class FlowPanel {
 
 function html(webview: vscode.Webview, extensionUri: vscode.Uri): string {
   const script = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'dist', 'flow.js'));
-  const styles = ['flow.css', 'chat.css', 'agent.css'].map((f) => webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'resources', f)));
+  const styles = ['flow.css', 'chat.css', 'agent.css', 'closeup.css', 'review.css'].map((f) => webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'resources', f)));
   const nonce = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
   // style-src needs 'unsafe-inline' for element.style, which positions the cards.
   return /* html */ `<!DOCTYPE html>

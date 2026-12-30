@@ -66,7 +66,28 @@ describe('AgentQueue', () => {
   });
 });
 
+describe('two ends in a row', () => {
+  it('are both shown, or the edits after them would count to the wrong work', () => {
+    const q = new AgentQueue();
+    q.push({ id: 'a', phase: 'start', action: 'edit', file: 'a.ts' });
+    q.next(0);
+    q.push({ id: 'd1', phase: 'end', action: 'done' });
+    q.push({ id: 'd2', phase: 'end', action: 'done' });
+    expect([q.next(600)?.step.id, q.next(1200)?.step.id]).toEqual(['d1', 'd2']);
+  });
+});
+
 describe('TrailFeed', () => {
+  it('ends the old prompt when another one takes over without a stop', () => {
+    const f = new TrailFeed();
+    const at = (label: string, ...paths: string[]) => ({ label, running: true, trail: paths.map((path, i) => ({ n: i + 1, path, action: 'edit' as const, lines: 1 })) });
+    f.take(at('one', 'a.ts'), false);
+    expect(f.take(at('two', 'b.ts'), false).map((s) => s.file ?? s.action)).toEqual(['done', 'b.ts', 'b.ts']);
+    expect(f.take(at('two', 'b.ts', 'c.ts'), false).map((s) => s.file ?? s.action)).toEqual(['c.ts', 'c.ts']);
+    expect(f.take(at('three'), false).map((s) => s.action)).toEqual(['done']);
+    expect(f.take(at('three', 'd.ts'), false).map((s) => s.file ?? s.action)).toEqual(['d.ts', 'd.ts']);
+  });
+
   const s = (n: number) => ({ n, path: `f${n}`, action: 'read' as const, lines: 0 });
   const trail = (k: number) => [...Array(k)].map((_, i) => s(i + 1));
   const starts = (steps: AgentStep[]) => steps.filter((x) => x.phase === 'start').map((x) => x.file);

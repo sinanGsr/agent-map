@@ -35,7 +35,7 @@ export interface ChangeSet {
 }
 
 export const FS_TOOL = 'fs';
-const STALE_MS = 5 * 60_000;
+export const STALE_MS = 5 * 60_000;
 const LABEL_MAX = 80;
 
 export function makeLabel(prompt: string): string {
