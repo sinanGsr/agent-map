@@ -132,6 +132,18 @@ body.vscode-light { --screen: #fff; }
 .m.GET, .m.ANY { background: color-mix(in srgb, var(--fe) 24%, transparent); }
 .m.CRON, .m.ON, .m.EXT, .m.FILE { background: color-mix(in srgb, var(--fg) 14%, transparent); }
 
+/* an API that runs elsewhere: each service is a panel with a filled head, its endpoints are rows in it */
+.api .box.service { border-color: color-mix(in srgb, var(--be) 55%, transparent); background: color-mix(in srgb, var(--be) 9%, var(--bg)); overflow: hidden; }
+.box.service .boxhead { background: color-mix(in srgb, var(--be) 26%, transparent); }
+.card.api { border-color: transparent; background: color-mix(in srgb, var(--be) 8%, var(--surface)); }
+.card.api b { flex: 1; min-width: 0; }
+.card.api .uses { flex: none; font-size: 9.5px; }
+.card.service { background: color-mix(in srgb, var(--be) 13%, var(--surface)); }
+:is(h2, .boxhead, .card.service) .c-icon.cloud { display: inline-block; width: 1.15em; height: 1.15em; margin-right: 6px; vertical-align: -.2em; fill: none; stroke: currentColor; stroke-width: 1.5; }
+
+/* Few enough to follow each one: then an arrow stays as thick as it is, however small the map. */
+.each .line.detail:not(.nav) { stroke-width: 1.6px; vector-effect: non-scaling-stroke; }
+
 /* a table: a cylinder with its columns */
 .card.table { display: flex; flex-direction: column; justify-content: center; padding: 22px 12px 8px; border-radius: 79px / 11px; background: color-mix(in srgb, var(--db) 13%, var(--surface)); }
 .card.table > b { text-align: center; flex: none; }

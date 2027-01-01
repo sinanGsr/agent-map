@@ -10,7 +10,7 @@ export function openQuestions(graph: FlowGraph) {
   const pick = (f: (n: FlowNode) => boolean) => graph.nodes.filter(f).slice(0, MAX_LISTED);
   const called = new Set(graph.edges.filter((e) => e.kind === 'call').map((e) => e.to));
   return {
-    missing: pick((n) => n.kind === 'missing'),
+    missing: pick((n) => n.kind === 'missing' || n.kind === 'api'),
     uncalled: pick((n) => n.kind === 'endpoint' && !called.has(n.id)),
     bare: pick((n) => n.kind === 'screen' && !linked.has(n.id)),
     noData: pick((n) => n.kind === 'endpoint' && !graph.edges.some((e) => e.from === n.id)),
@@ -77,7 +77,7 @@ export function parseAnswer(answer: string, graph: FlowGraph): { links: AiLink[]
     const to = nodes.get(item?.to);
     if (!from || !to) continue;
     const ok =
-      (from.kind === 'missing' && to.kind === 'endpoint') ||
+      ((from.kind === 'missing' || from.kind === 'api') && to.kind === 'endpoint') ||
       (from.kind === 'screen' && (to.kind === 'endpoint' || to.kind === 'table')) ||
       (from.kind === 'endpoint' && to.kind === 'table');
     if (ok) links.set(`${from.id}\n${to.id}`, { from: from.id, to: to.id, why: String(item.why ?? '').slice(0, 160) });

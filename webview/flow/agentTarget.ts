@@ -191,7 +191,7 @@ function cardOfRoute(graph: FlowGraph, own: FlowNode[], r: RouteName): string[] 
   for (let n = 0; n === 0 || (paths.length && paths.every((p) => p.length >= n && p[n - 1] === paths[0][n - 1] && p[n - 1] !== ':')); n++) {
     const path = [...(paths[0] ?? []).slice(0, n), ...r.path];
     for (const node of indexOf(graph).routes.get(routeKey({ method: r.method, path })) ?? []) {
-      if (here.has(node.id) || node.kind === 'missing') hits.add(node.id);
+      if (here.has(node.id) || node.kind === 'missing' || node.kind === 'api') hits.add(node.id);
     }
   }
   return hits.size === 1 ? [...hits] : [];

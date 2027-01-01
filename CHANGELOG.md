@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.14
+- Fixed: pages that only hand on a screen (`export { default } from '@/screens/Login'`) were missing from the map. So when Claude changed such a screen, the close-up showed a file name instead of the screen
+- **RTK Query:** endpoints made with `createApi` and `injectEndpoints` are on the map, connected to the screens that use their hooks
+- Links between screens written as `router.push({ pathname: '/boats' })` are found too
+
+## 0.0.13
+- **A view of its own for apps without a backend folder:** when the app only calls APIs, the map now shows those APIs instead of an empty database and "calls without a backend match". Each service has its own panel with its endpoints, how many screens use each, and arrows to those screens. Click an endpoint to see who calls it and where. Add the backend folder later and its routes and tables take their place
+- Fixed: the map stayed empty for projects where a name such as `toString` stood in the place of an address
+
 ## 0.0.12
 - **Use ponytail:** a switch in the text box. When it is on, Claude works by the rules of [Ponytail](https://github.com/DietrichGebert/ponytail): the smallest change that does the job, nothing nobody asked for. That can save tokens on bigger tasks. Only the rules are used: nothing is installed and no setting is changed. Off until you switch it on
 - **The plan usage is a tiny bar now, and fills up:** it shows how much of the 5-hour limit is used instead of what is left. It turns orange at 75% and red at 90%; point at it to see when the limit starts again

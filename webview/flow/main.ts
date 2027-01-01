@@ -9,6 +9,7 @@ import type { MapStep } from './agentQueue';
 import { nodesTouched, sharedBy } from './agentTarget';
 import { asStep } from './agentTrail';
 import { createBigMap } from './bigMap';
+import { icon } from './chatIcons';
 import { createChat, type ChatSaved } from './chat';
 import { closeUpOf, type CloseUp } from './closeup';
 import { closeBody, closeSize } from './closeupCards';
@@ -41,6 +42,7 @@ interface Saved {
 declare function acquireVsCodeApi(): { postMessage(m: FlowFromWebview): void; getState(): Saved | undefined; setState(s: Saved): void };
 
 const vscode = acquireVsCodeApi();
+const MANY_CALLS = 60;
 const LANE_NAME: Record<Lane, string> = { db: 'Database', be: 'Backend', fe: 'Frontend' };
 const STATE_RANK: Record<FileState, number> = { read: 0, edited: 1, created: 2, deleted: 3 };
 
@@ -125,6 +127,7 @@ let graph: FlowGraph | null = null;
 let aiLinks = 0;
 let focus: Focus | null = saved.focus ?? null;
 let showAll = saved.all ?? false;
+/** Until the user chooses: not where screens and an API are all there is, because there the calls matter. */
 let showNav = saved.nav ?? true;
 let allLines = saved.lines ?? false;
 let selected: string | null = null;
@@ -232,6 +235,7 @@ function render(refit: boolean, at?: typeof camera | null): void {
   clearTimeout(renderTimer);
   drawNothing();
   view.classList.toggle('closeup', !!closeup);
+  view.classList.toggle('api', !!graph.api);
   nodesById = nodesNow();
   if (focus) {
     const ids = new Set(graph.nodes.map((n) => n.id));
@@ -244,7 +248,7 @@ function render(refit: boolean, at?: typeof camera | null): void {
   // Between whole boxes, screen links say little and cover everything.
   if (!showNav || fold) shown = { ...shown, edges: shown.edges.filter((e) => e.kind !== 'nav') };
   laidOutFor = { w: view.clientWidth, h: view.clientHeight };
-  scene = layout(shown, { fold, merge: !focus && !closeup, keepEmpty: !focus && !closeup, view: laidOutFor, size: closeup ? (n) => closeSize(n, closeup!.edits.get(n.id)) : undefined });
+  scene = layout(shown, { fold, merge: !focus && !closeup, keepEmpty: !focus && !closeup, leaveOut: graph.api && ['db'], view: laidOutFor, size: closeup ? (n) => closeSize(n, closeup!.edits.get(n.id)) : undefined });
   const before = cardsById;
   cardsById = new Map(scene.cards.map((c) => [c.id, c]));
   const isLarge = !fold && isBig(scene.cards.length, scene.links.length);
@@ -310,8 +314,9 @@ function render(refit: boolean, at?: typeof camera | null): void {
 }
 
 function buildBox(b: Box): HTMLElement {
-  const el = h('div', { class: `box ${b.lane}${b.members.every((n) => n.kind === 'missing') ? ' missing' : ''}` },
-    h('button', { class: 'boxhead', title: `Show only ${b.title}`, style: `--inv:${inv}`, onclick: () => setFocus({ seeds: b.members.map((n) => n.id), title: b.title }) }, b.title, h('small', {}, String(b.members.length))));
+  const api = b.members.every((n) => n.kind === 'api');
+  const el = h('div', { class: `box ${b.lane}${b.members.every((n) => n.kind === 'missing') ? ' missing' : api ? ' service' : ''}` },
+    h('button', { class: 'boxhead', title: `Show only ${b.title}`, style: `--inv:${inv}`, onclick: () => setFocus({ seeds: b.members.map((n) => n.id), title: b.title }) }, api && icon('cloud'), b.title, h('small', {}, String(b.members.length))));
   place(el, b);
   return el;
 }
@@ -379,7 +384,7 @@ function nodeCard(n: FlowNode): HTMLElement {
       ? [h('b', {}, n.label), h('small', {}, n.sub), preview(n, !!edit)]
       : n.lane === 'db'
         ? [h('b', {}, n.label), columnList(n)]
-        : [n.method ? h('em', { class: `m ${n.method}` }, n.method) : h('em', { class: 'm EXT' }, 'EXT'), h('b', {}, n.label)];
+        : [n.method ? h('em', { class: `m ${n.method}` }, n.method) : h('em', { class: 'm EXT' }, 'EXT'), h('b', {}, n.label), n.kind === 'api' && usedBy(n.id)];
   // A click on a changed card shows the change. Once it is kept or discarded, the card is a card again.
   const change = () => (edit ? changed.find((f) => f.file === edit.file) : impactFor || replayAt !== null ? undefined : changesOf(n)[0]);
   const act = () => {
@@ -396,6 +401,12 @@ function nodeCard(n: FlowNode): HTMLElement {
   return el;
 }
 
+/** How many screens call it: with no code of the API at hand, that is what there is to know about it. */
+function usedBy(id: string): HTMLElement {
+  const screens = new Set(graph!.edges.filter((e) => e.to === id && e.kind === 'call').map((e) => e.from)).size;
+  return h('small', { class: 'uses' }, `${screens} ${screens === 1 ? 'screen' : 'screens'}`);
+}
+
 function columnList(n: FlowNode): HTMLElement | null {
   const cols = n.columns ?? [];
   if (!cols.length) return null;
@@ -407,16 +418,18 @@ function columnList(n: FlowNode): HTMLElement | null {
 
 function foldedCard(c: Card): HTMLElement {
   const m = c.members!;
-  const unit = m[0].kind === 'missing' ? 'unmatched call' : c.lane === 'db' ? 'table' : c.lane === 'fe' ? 'screen' : m[0].kind === 'job' ? 'job' : m[0].kind === 'external' ? 'service' : 'route';
+  const api = m.every((n) => n.kind === 'api');
+  const unit = api ? 'endpoint' : m[0].kind === 'missing' ? 'unmatched call' : c.lane === 'db' ? 'table' : c.lane === 'fe' ? 'screen' : m[0].kind === 'job' ? 'job' : m[0].kind === 'external' ? 'service' : 'route';
   const names = m.slice(0, 4).map((n) => n.label).join(', ');
-  return button(`card folded ${c.lane}${m.every((n) => n.kind === 'missing') ? ' missing' : ''}`, `${c.title}, ${m.length} ${unit}s`,
+  return button(`card folded ${c.lane}${m.every((n) => n.kind === 'missing') ? ' missing' : api ? ' service' : ''}`, `${c.title}, ${m.length} ${unit}s`,
     () => setFocus({ seeds: m.map((n) => n.id), title: c.title }),
-    h('b', {}, c.title), h('span', { class: 'count' }, `${m.length} ${unit}${m.length === 1 ? '' : 's'}`), h('small', {}, names),
+    h('b', {}, api && icon('cloud'), c.title), h('span', { class: 'count' }, `${m.length} ${unit}${m.length === 1 ? '' : 's'}`), h('small', {}, names),
     c.lane === 'fe' && h('span', { class: 'thumbs' }, ...m.slice(0, 4).map(thumbnail)));
 }
 
 /** Changed files stand between the tables and the screens, but that does not make them backend code. */
 function bandName(lane: Lane): Child[] {
+  if (graph!.api && lane === 'be' && !closeup?.files.length) return [icon('cloud'), 'API', h('small', {}, graph!.api.host ?? 'outside this project')];
   const inBand = closeup?.files.length && lane === 'be' ? shown!.nodes.filter((n) => n.lane === lane) : [];
   if (inBand.length && inBand.every((n) => n.kind === 'file')) return ['Files'];
   return [inBand.some((n) => n.kind === 'file') ? `${LANE_NAME[lane]} and files` : LANE_NAME[lane], h('small', {}, stackFor(lane))];
@@ -472,7 +485,7 @@ function emptyHint(lane: Lane): HTMLElement {
 function linePath(curve: Curve, level: Level): SVGElement {
   const { kind, ai, width } = lineStyle(curve, level);
   const path = svg('path', { d: curve.d, class: `line ${level} ${kind}${ai ? ' ai' : ''}`, 'stroke-width': width });
-  const marker = `url(#${level}-${ai ? 'ai' : kind})`;
+  const marker = `url(#${fewCalls() ? 'main' : level}-${ai ? 'ai' : kind})`;
   if (curve.startArrow) path.setAttribute('marker-start', marker);
   if (curve.endArrow) path.setAttribute('marker-end', marker);
   return path;
@@ -497,16 +510,20 @@ function drawLines(isLarge: boolean): void {
   lineDetail();
 }
 
+/** Screens and their API are all there is to see: then every arrow is worth drawing, as long as one can follow them. */
+const fewCalls = () => !!graph?.api && !scene!.fold && scene!.links.filter((l) => l.kind !== 'nav').length <= MANY_CALLS;
+
 /** Only the main lines at this zoom? */
 function simple(): boolean {
-  return hasMain && !closeup && !allLines && camera.z < Math.min(1.6, fitZoom * 1.4);
+  return hasMain && !closeup && !allLines && !fewCalls() && camera.z < Math.min(1.6, fitZoom * 1.4);
 }
 
 /** Zoomed out: main lines. Zoomed in: every line. Hovering a card shows its own lines at any zoom. */
 function lineDetail(): void {
   const few = simple();
   view.classList.toggle('simple', few);
-  linesBtn.hidden = !hasMain;
+  view.classList.toggle('each', fewCalls());
+  linesBtn.hidden = !hasMain || fewCalls();
   linesBtn.classList.toggle('on', allLines);
   linesBtn.setAttribute('aria-pressed', String(allLines));
   linesBtn.title = few ? 'Only the main lines are drawn. Zoom in, hover a card, or click here for all of them.' : 'Draw every line at any zoom';
@@ -637,7 +654,9 @@ function drawStatus(): void {
   fill(status,
     problem,
     !!graph.limit && h('span', { class: 'warn', title: 'To make room, right-click a folder you do not need in the Explorer and choose "Hide from Map"' }, `Too many files: only the first ${graph.limit.toLocaleString()} were read. Hide folders to make room`),
-    h('span', {}, `${count((n) => n.lane === 'fe')} screens · ${count((n) => n.kind === 'endpoint')} routes · ${count((n) => n.lane === 'db')} tables`),
+    h('span', {}, graph.api
+      ? [[count((n) => n.lane === 'fe'), 'screen'], [count((n) => n.kind === 'api'), 'API endpoint'], [count((n) => n.lane === 'db'), 'table']].filter(([n]) => n).map(([n, what]) => `${n} ${what}${n === 1 ? '' : 's'}`).join(' · ')
+      : `${count((n) => n.lane === 'fe')} screens · ${count((n) => n.kind === 'endpoint')} routes · ${count((n) => n.lane === 'db')} tables`),
     missing > 0 && h('span', { class: 'warn' }, `${missing} ${missing === 1 ? 'call' : 'calls'} without a backend match`),
     aiLinks > 0 && h('span', { class: 'ailinks' }, `${aiLinks} AI ${aiLinks === 1 ? 'link' : 'links'} `, h('button', { onclick: () => vscode.postMessage({ type: 'clearAi' }) }, 'Remove')),
     busy && h('span', { class: 'busy' }, busy),
@@ -671,10 +690,12 @@ function drawDetails(): void {
   const to = edges.filter((e) => e.to === n.id);
   const none = from.length + to.length === 0;
   fill(details,
-    h('div', { class: 'top' }, h('span', { class: `tag ${n.lane}` }, { table: 'Table', endpoint: 'Route', job: 'Background job', missing: 'No backend found', external: 'External API', screen: 'Screen', file: 'File' }[n.kind]),
+    h('div', { class: 'top' }, h('span', { class: `tag ${n.lane}` }, { table: 'Table', endpoint: 'Route', job: 'Background job', missing: 'No backend found', external: 'External API', api: 'API', screen: 'Screen', file: 'File' }[n.kind]),
       h('button', { class: 'close', 'aria-label': 'Close details', onclick: () => select(null) }, '×')),
     h('h3', {}, n.method ? h('em', { class: `m ${n.method}` }, n.method) : null, n.label),
     n.file ? h('button', { class: 'src', onclick: () => vscode.postMessage({ type: 'open', file: n.file, line: n.line }) }, `${n.file}:${n.line}`) : null,
+    n.kind === 'api' && h('p', {}, `Runs ${n.sub.includes('.') ? `on ${n.sub}, ` : ''}outside of this project. Is its code in another folder? Add it to see its routes and tables.`),
+    n.kind === 'api' && h('button', { class: 'wide', onclick: () => vscode.postMessage({ type: 'linkFolder' }) }, 'Add backend folder'),
     n.kind === 'missing' && h('p', {}, 'The frontend calls this, but no route for it was found. Add the backend folder, or let your AI find it.'),
     ...changesOf(n).map((f) => h('button', { class: 'wide', title: f.name, onclick: () => review.open(f.id) }, `Show the change in ${fileName(f.name)}`)),
     n.kind !== 'file' && h('button', { class: 'wide', onclick: () => setFocus({ seeds: [n.id], title: n.label }) }, 'Show only this flow'),
@@ -1242,6 +1263,7 @@ window.addEventListener('message', (event: MessageEvent<FlowToWebview>) => {
   switch (msg.type) {
     case 'graph': {
       const first = !graph;
+      if (first && saved.nav === undefined) showNav = !msg.graph.api;
       const old = graph;
       graph = msg.graph;
       failed = false;

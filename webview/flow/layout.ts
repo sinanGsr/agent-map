@@ -100,7 +100,7 @@ function groupNodes(nodes: FlowNode[], merge: boolean, single: boolean): Map<str
       for (const n of nodes) {
         if (n.lane !== lane) continue;
         const title = name(n);
-        const id = `${lane}|${title}${n.kind === 'missing' ? '|missing' : ''}`;
+        const id = `${lane}|${title}${n.kind === 'missing' || n.kind === 'api' ? `|${n.kind}` : ''}`;
         const box = map.get(id);
         if (box) box.members.push(n);
         else map.set(id, { id, title, members: [n] });
@@ -131,6 +131,8 @@ export interface LayoutOptions {
   merge?: boolean;
   /** Draw bands without content too, so the user sees what was not found. */
   keepEmpty: boolean;
+  /** Except these. */
+  leaveOut?: Lane[];
   /** Size of the visible area. The width of the scene is chosen to fill it best. */
   view?: { w: number; h: number };
   /** Cards with a size of their own, e.g. bigger because there is more to say. undefined: the usual size. */
@@ -479,7 +481,7 @@ function stack(scene: Scene, lineup: Box[][], room: number[], opts: LayoutOption
   let y = 0;
   for (const l of LANES) {
     const mine = lane(l);
-    if (!mine.length && !opts.keepEmpty) continue;
+    if (!mine.length && (!opts.keepEmpty || opts.leaveOut?.includes(l))) continue;
     if (scene.bands.length) y += channel(BAND_GAP + 2 * BAND_PAD, BAND_NAME) - 2 * BAND_PAD;
     const top = y;
     y += BAND_PAD;

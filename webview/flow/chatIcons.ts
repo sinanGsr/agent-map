@@ -1,5 +1,6 @@
 // The few icons of the chat, drawn here so no font or image file is needed.
 const PATHS = {
+  cloud: 'M4.8 12.5a3 3 0 0 1-.3-6 3.8 3.8 0 0 1 7.3.9 2.6 2.6 0 0 1-.3 5.1z',
   send: 'M8 13V3.5M3.8 7.5 8 3.3l4.2 4.2',
   stop: 'M4.5 4.5h7v7h-7z',
   add: 'M8 3v10M3 8h10',

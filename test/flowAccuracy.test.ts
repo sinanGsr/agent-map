@@ -1,5 +1,6 @@
 // Arrows that were wrong, and projects whose map was empty, before 0.0.7.
 import { describe, expect, it } from 'vitest';
+import { closeUpOf } from '../webview/flow/closeup';
 import { extract, LANG_BY_EXT } from '../src/flow/extract';
 import { buildGraph } from '../src/flow/link';
 import { clean } from '../src/flow/text';
@@ -195,5 +196,54 @@ describe('routers with a short name', () => {
       'server/boats.js': "const r = require('express').Router();\nr.get('/', async (req, res) => res.json(await pool.query('SELECT * FROM boats')));\nmodule.exports = r;",
       'schema.sql': 'CREATE TABLE boats (id int);',
     })).toEqual(['GET /api/boats -read-> boats']);
+  });
+});
+
+describe('pages that only hand on a screen, and RTK Query', () => {
+  const API = `import { createApi } from '@reduxjs/toolkit/query/react';
+export const api = createApi({
+  baseQuery,
+  endpoints: (build) => ({
+    getMe: build.query<User, void>({ query: () => '/users/me', providesTags: ['Me'] }),
+    listBoats: build.infiniteQuery<Page<Boat>, { q: string }, () => void>({
+      query: ({ pageParam }) => ({ url: 'boats', params: { query: pageParam } }),
+    }),
+    getBoat: build.query<Boat, string>({ query: (id) => \`/boats/\${encodeURIComponent(id)}\` }),
+    setSaved: build.mutation<void, { id: string; saved: boolean }>({
+      query: ({ id, saved }) => ({ url: \`/saved/\${id}\`, method: saved ? 'PUT' : 'DELETE' }),
+    }),
+    unused: build.mutation({ query: (body) => ({ url: '/unused', method: 'POST', body }) }),
+  }),
+});
+export const { useGetMeQuery, useListBoatsInfiniteQuery, useLazyGetBoatQuery, useSetSavedMutation } = api;`;
+  const files = {
+    'm/package.json': '{"dependencies":{"expo":"1","expo-router":"1"}}',
+    'm/src/api/config.ts': "export const API_BASE_URL = (process.env.EXPO_PUBLIC_API_URL || 'https://api.boats.com/v1').replace(/x/, '');",
+    'm/src/api/boats.ts': API,
+    'm/src/app/me.tsx': "export { default } from '@/screens/Me';",
+    'm/src/app/boats.tsx': "import BoatsScreen from '@/screens/BoatsScreen';\nexport default BoatsScreen;",
+    'm/src/app/other.tsx': "export { OtherScreen as default } from '@/screens';",
+    'm/src/app/parts.tsx': "export { default as Part } from '@/screens/Me';",
+    'm/src/screens/index.ts': "export * from './OtherScreen';",
+    'm/src/screens/OtherScreen.tsx': "import { useSetSavedMutation } from '@/api/boats';\nexport function OtherScreen() { const [save] = useSetSavedMutation(); return <Text>Other</Text>; }",
+    'm/src/screens/Me/index.tsx': "import { useGetMeQuery } from '@/api/boats';\nexport default function Me() { const me = useGetMeQuery(); return <Button title=\"Go\" onPress={() => router.push({ pathname: '/boats', params: {} })} />; }",
+    'm/src/screens/BoatsScreen.tsx': "import { useListBoatsInfiniteQuery, useLazyGetBoatQuery } from '@/api/boats';\nexport default function BoatsScreen() { useListBoatsInfiniteQuery(); useLazyGetBoatQuery(); return <Text>Boats</Text>; }",
+  };
+
+  it('draws each page once, with the calls and links of its screen only', () => {
+    const g = graphOf(files);
+    const name = new Map(g.nodes.map((n) => [n.id, `${n.method ? `${n.method} ` : ''}${n.label}`]));
+    expect(g.nodes.filter((n) => n.lane === 'fe').map((n) => `${n.sub} ${n.file}`).sort()).toEqual([
+      '/boats m/src/screens/BoatsScreen.tsx', '/me m/src/screens/Me/index.tsx', '/other m/src/screens/OtherScreen.tsx',
+    ]);
+    expect(g.edges.map((e) => `${name.get(e.from)} ${e.op} ${name.get(e.to)}`).sort()).toEqual([
+      'Boats read GET /boats', 'Boats read GET /boats/:id', 'Me read Boats', 'Me read GET /users/me', 'Other write DELETE /saved/:id', 'Other write PUT /saved/:id',
+    ]);
+    expect(g.api).toEqual({ host: 'api.boats.com' });
+  });
+
+  it('shows the screen when Claude edits its file', () => {
+    const edit = { id: '1', phase: 'end' as const, action: 'edit' as const, file: 'm/src/screens/Me/index.tsx', before: 'a', after: 'b', ok: true };
+    expect(closeUpOf(graphOf(files), [edit])).toMatchObject({ changed: ['fe:m/src/app/me.tsx'], files: [] });
   });
 });

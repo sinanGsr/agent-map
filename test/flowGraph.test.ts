@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { buildPrompt, parseAnswer } from '../src/flow/aiLinks';
 import { extract, LANG_BY_EXT } from '../src/flow/extract';
 import { applyAiLinks, buildGraph } from '../src/flow/link';
+import { sharedHost } from '../src/flow/paths';
 import type { FlowGraph } from '../src/shared/flow';
 import { affected, impactOf, nodesOfFile } from '../webview/flow/impact';
 import { curves, layout, mainLines, pathThrough, subgraph } from '../webview/flow/layout';
@@ -54,9 +55,37 @@ describe('buildGraph', () => {
     expect(nodesOfFile(g, 'app/lib/auth_controller.dart')).toEqual(['fe:app/lib/pages/login_page.dart']);
   });
 
-  it('keeps a call without a backend as a "missing" node', () => {
-    const { 'server/index.js': _a, 'server/boats.js': _b, ...rest } = APP;
-    expect(graphOf(rest).nodes.filter((n) => n.kind === 'missing').map((n) => `${n.method} ${n.label}`).sort()).toEqual(['GET /boats', 'POST /auth/login']);
+  it('keeps a call without a route as a "missing" node', () => {
+    const g = graphOf({ ...APP, 'server/auth.js': '', 'server/index.js': APP['server/index.js'].replace(/.*login.*/g, '') });
+    expect(g.nodes.filter((n) => n.kind === 'missing').map((n) => `${n.method} ${n.label}`)).toEqual(['POST /auth/login']);
+    expect(g.api).toBeUndefined();
+  });
+
+  it('draws the API of a project without a backend as an API, with its arrows', () => {
+    const { 'server/index.js': _a, 'server/boats.js': _b, 'server/auth.js': _c, ...app } = APP;
+    const g = graphOf(app);
+    expect(g.nodes.filter((n) => n.lane === 'be').map((n) => `${n.kind} ${n.method} ${n.label} ${n.group}`).sort()).toEqual(['api GET /boats API', 'api POST /auth/login API']);
+    expect(show(g).filter((l) => l.includes('GET') || l.includes('POST'))).toEqual(['Home -read-> GET /boats', 'Login -write-> POST /auth/login']);
+    expect(g.api).toEqual({});
+    const scene = layout(g, { fold: false, keepEmpty: true, leaveOut: ['db'] });
+    expect(scene.bands.map((b) => b.lane)).toEqual(['be', 'fe']);
+    expect(curves(scene).filter((c) => c.link.kind === 'call')).toHaveLength(2);
+  });
+
+  it('names the host of the API, and gives every other service a box of its own', () => {
+    const page = (calls: string) => `export default function P() { useEffect(() => { ${calls} }); return <p>x</p>; }`;
+    const g = graphOf({
+      'web/lib/config.ts': `export const API_BASE_URL = 'https://api.boats.com/v1';`,
+      'web/app/x/page.tsx': page("fetch(`${API_BASE_URL}/boats`); fetch('https://maps.example.org/geo/find');"),
+    });
+    expect(g.api).toEqual({ host: 'api.boats.com' });
+    expect([sharedHost(['dev-api.boats.com', 'api.boats.com']), sharedHost(['a.co.uk', 'b.co.uk']), sharedHost(['x.com', 'y.org']), sharedHost([])]).toEqual(['boats.com', undefined, undefined, undefined]);
+    expect(g.nodes.filter((n) => n.kind === 'api').map((n) => [n.label, n.sub, n.group])).toEqual([['/boats', 'api.boats.com', 'API'], ['/geo/find', 'maps.example.org', 'maps.example.org']]);
+  });
+
+  it('survives names every object has, and constants that are no path', () => {
+    const g = graphOf({ 'app/pubspec.yaml': 'name: a', 'app/lib/pages/a_page.dart': `class APage extends StatelessWidget {\n final endpoint = 'Unknown';\n Widget build(c) { dio.get(x.toString); dio.get(endpoint); dio.get('/ok/it'); }\n}` });
+    expect(g.nodes.filter((n) => n.lane === 'be').map((n) => n.label)).toEqual(['/ok/it']);
   });
 
   it('takes the direction from the route when the call hides its method', () => {

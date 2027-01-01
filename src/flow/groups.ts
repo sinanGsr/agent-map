@@ -30,17 +30,17 @@ function trail(n: FlowNode): string[] {
 
 export function assignGroups(nodes: FlowNode[]): void {
   // Calls without a backend get the same kind of boxes, under a name of their own.
-  const missing = nodes.filter((n) => n.kind === 'missing' && !n.group);
+  const missing = nodes.filter((n) => (n.kind === 'missing' || n.kind === 'api') && !n.group);
   for (const n of missing) if (isAuth(n.label)) n.group = 'Auth';
   split(missing.filter((n) => !n.group).map((node) => ({ node, trail: trail(node) })), 0, '');
   const size = new Map<string, number>();
   missing.forEach((n) => size.set(n.group, (size.get(n.group) ?? 0) + 1));
-  for (const n of missing) n.group = n.group && size.get(n.group)! > 1 && missing.length > 8 ? n.group : missing.length > 8 ? 'Other' : 'Not found';
+  for (const n of missing) n.group = n.group && size.get(n.group)! > 1 && missing.length > 8 ? n.group : missing.length > 8 ? 'Other' : n.kind === 'api' ? 'API' : 'Not found';
 
   for (const lane of ['be', 'fe'] as const) {
     const open: { node: FlowNode; trail: string[] }[] = [];
     for (const node of nodes) {
-      if (node.lane !== lane || node.group || node.kind === 'missing') continue;
+      if (node.lane !== lane || node.group || node.kind === 'missing' || node.kind === 'api') continue;
       if (isAuth(`${node.label} ${trail(node).join(' ')}`)) node.group = 'Auth';
       else open.push({ node, trail: trail(node) });
     }

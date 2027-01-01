@@ -11,6 +11,7 @@ export type NodeKind =
   | 'job' // BE: runs by itself (schedule, database trigger)
   | 'missing' // BE: the frontend calls it, but no code for it was found
   | 'external' // BE: a third-party API
+  | 'api' // BE: an endpoint of an API outside of a project that has no backend itself
   | 'screen' // FE: a page or screen
   | 'file'; // Never from the analyzer: a changed file without a card, drawn in the close-up only
 
@@ -85,6 +86,11 @@ export interface FlowGraph {
   owners: Record<string, number[]>;
   ownerIds: string[];
   fileCount: number;
+  /** The project has no backend: what it calls runs elsewhere, and is drawn as an API instead of as "not found". */
+  api?: {
+    /** Where most of it runs, when the code says so: "api.example.com". */
+    host?: string;
+  };
   /** Set when the project has more files than are read: how many were read. */
   limit?: number;
   /** The language with the most files we cannot read, e.g. "Ruby". */

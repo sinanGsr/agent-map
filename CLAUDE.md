@@ -66,6 +66,9 @@ Helps a developer who uses Claude Code stay in control of their codebase. Git sh
 - ORM models count only where the file can see the model (`modelIn` in `link.ts`): a name alone is no evidence. `test/flowAccuracy.test.ts` has every arrow that was once wrong: add to it before fixing one.
 - Paths in change sets are relative to the first folder; a file of another folder is `../api/x.ts` (`toProjectRelative`).
 - Regex-based on purpose (small, all languages alike). A wrong arrow is worse than a missing one: on a tie between routes, draw nothing. Calls without a route stay visible as dashed "not found" nodes.
+- No backend in the project (`findApi` in `link.ts`: fewer than one route per 10 calls): `graph.api` is set, calls become `api` nodes instead of `missing`/`external` (same `miss:` ids, so AI links keep working), one box per foreign host, no empty database band, and with up to 60 calls every arrow is drawn (`fewCalls` in `main.ts`). Arrows between screens are off there until the user turns them on.
+- A page that only hands on a screen (`export { default } from '@/screens/Login'`): `bodyOf` in `link.ts` finds the file with the code. The node keeps the id of the route file, but its `file` is the screen's, so clicks and Claude's edits land on it.
+- RTK Query (`src/flow/rtkQuery.ts`): each endpoint is a unit of its own, also known by its hooks (`Unit.also`), and the `createApi(…)` around them is none.
 - Zoomed out, only the main lines are drawn (box to box, the strongest per box: `mainLines`); zooming in, hovering or "All lines" shows the rest. "Reset view" (R) restores the first view.
 - Screens are drawn as a phone or browser with the real titles, fields and buttons from the code (`wire.ts` per file, unfolded through components in `link.ts`, drawn by `webview/flow/preview.ts`). Tables list their columns (`columns.ts`).
 - Above 70 nodes, boxes fold into single cards; click one to see only its flow. A click on a card lights up its whole path.

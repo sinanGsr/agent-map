@@ -3,7 +3,7 @@ import type { AiLink, Column, FlowEdge, FlowGraph, FlowNode, FlowOp, WireItem } 
 import type { FileFacts, Ref, Unit } from './extract';
 import { assignGroups, humanize } from './groups';
 import { assignTableGroups } from './tableGroups';
-import { bestRoute, parseUrl, pathString } from './paths';
+import { bestRoute, parseUrl, pathString, sharedHost } from './paths';
 import { Resolver, type Project } from './resolve';
 import { SHARE_FROM, Sight } from './sight';
 
@@ -14,6 +14,10 @@ const MANY = 3;
 /** Pieces kept per screen preview, and columns per table. */
 const MAX_WIRE = 10;
 const MAX_COLUMNS = 60;
+/** With fewer routes than one per this many calls, the backend is not here. A frontend often has one or two of its own. */
+const CALLS_PER_ROUTE = 10;
+/** An API with more endpoints than this is put into boxes by topic, not into one named after its host. */
+const ONE_HOST = 8;
 
 type Fact<K extends 'calls' | 'stores' | 'navs'> = FileFacts[K][number];
 
@@ -79,6 +83,8 @@ class Linker {
   /** Constant name -> value, or null when files disagree. */
   private readonly constants = new Map<string, string | null>();
   private readonly screens = new Map<string, FlowNode>(); // by file
+  /** Route file that only hands on a screen -> the file with that screen. */
+  private readonly bodies = new Map<string, string>();
   /** Helper function -> the tables it opens by parameter, with the file it lives in. */
   private readonly tableHelpers = new Map<string, { file: string; index: number; store: Fact<'stores'> }[]>();
   private readonly unitIndex = new Map<string, Map<string, Unit[]>>();
@@ -126,11 +132,13 @@ class Linker {
       }
       const index = new Map<string, Unit[]>();
       for (const u of f.units) {
-        const list = index.get(u.name);
-        if (list) list.push(u);
-        else {
-          index.set(u.name, [u]);
-          push(this.unitFiles, u.name, key);
+        for (const name of [u.name, ...(u.also ?? [])]) {
+          const list = index.get(name);
+          if (list) list.push(u);
+          else {
+            index.set(name, [u]);
+            push(this.unitFiles, name, key);
+          }
         }
       }
       this.unitIndex.set(key, index);
@@ -153,6 +161,7 @@ class Linker {
 
     const routes = endpoints.map((e) => ({ method: e.method, segments: e.segments, node: e.node, callable: e.callable }));
     const index = this.indexRoutes(routes.filter((r) => !r.callable && r.node.kind === 'endpoint'));
+    this.api = this.findApi(endpoints.length);
     const byName = new Map(routes.filter((r) => r.callable).map((r) => [r.node.label, r.node]));
     const navIndex = this.indexNavigation();
     // Many screens share a call or a link. Where it leads is the same for all of them.
@@ -184,13 +193,14 @@ class Linker {
 
     const nodes = [...this.nodes.values()];
     const edges = [...this.edges.values()];
+    this.groupApi(nodes);
     assignGroups(nodes);
     assignTableGroups(nodes, edges);
     const ownerIds = nodes.map((n) => n.id);
     const position = new Map(ownerIds.map((id, i) => [id, i]));
     const owners: Record<string, number[]> = {};
     for (const [file, ids] of this.owners) owners[file] = [...ids].map((id) => position.get(id)!);
-    return { roots: [], nodes, edges, owners, ownerIds, fileCount: this.project.files.size };
+    return { roots: [], nodes, edges, owners, ownerIds, fileCount: this.project.files.size, ...(nodes.some((n) => n.kind === 'api') ? { api: this.api } : {}) };
   }
 
   // ---------- nodes ----------
@@ -229,8 +239,12 @@ class Linker {
     const add = (file: string, label: string, line = 1, route = '') => {
       if (this.screens.has(file)) return;
       const rel = file.slice(file.indexOf('/') + 1);
-      this.screens.set(file, this.node({ id: `fe:${file}`, lane: 'fe', kind: 'screen', label, sub: route || rel.split('/').pop()!, file, line }));
+      const body = this.bodyOf(file);
+      if (body) this.bodies.set(file, body);
+      // The card stands for the code one works on, not for the one line that hands it on.
+      this.screens.set(file, this.node({ id: `fe:${file}`, lane: 'fe', kind: 'screen', label, sub: route || rel.split('/').pop()!, file: body ?? file, line }));
     };
+    const byFolder: [string, string][] = [];
 
     // 1. Components a router names. The most reliable source, so it wins over folder names.
     const routed = new Map<string, number>(); // root -> count
@@ -267,12 +281,15 @@ class Linker {
           add(key, name ? humanize(name) + (/^[[$:]/.test(segs.at(-1)!) ? ' detail' : '') : 'Home', 1, '/' + segs.join('/'));
         } else if (!(routed.get(key.split('/')[0]) ?? 0) && /(?:^|\/)(screens|views)\//.test(rel) && /^[A-Z]/.test(base) && /\.(jsx|tsx|js|vue)$/.test(rel)) {
           // 3. No router found: trust the folder name.
-          add(key, humanize(base));
+          byFolder.push([key, humanize(base)]);
         }
       } else if (f.screenClasses.length && !/(?:^|\/)(widgets?|components?|common|shared)\//.test(rel)) {
         add(key, humanize(f.screenClasses[0].name), f.screenClasses[0].line);
       }
     }
+
+    const shown = new Set(this.bodies.values());
+    for (const [key, label] of byFolder) if (!shown.has(key)) add(key, label);
 
     // 4. An app without a router is one screen. Only where nothing else was found, or App would be drawn on top of its pages.
     const withScreens = new Set([...this.screens.keys()].map((k) => this.packageOf(k).dir));
@@ -283,6 +300,21 @@ class Linker {
       withScreens.add(dir); // the first one: src/App.tsx and an example's App.tsx are not two apps
       add(key, 'App');
     }
+  }
+
+  /** The file with the code of a page that only hands on the default export of another one. */
+  private bodyOf(file: string): string | undefined {
+    let at = file;
+    for (let i = 0; i < 5; i++) {
+      const from = this.project.files.get(at)!.defaultFrom;
+      if (!from) break;
+      const targets = this.resolver.resolve(at, from.spec);
+      // `export { Login as default } from '@/screens'`: through the barrel to the file that has it.
+      const next = (from.name && this.throughBarrels(targets).find((k) => this.unitIndex.get(k)!.has(from.name!))) || targets[0];
+      if (!next || next === at || this.project.files.get(next)!.lang !== 'js') break;
+      at = next;
+    }
+    return at === file ? undefined : at;
   }
 
   /** The route of a file that is a page by its place: Expo Router, Remix, React Router's framework mode, TanStack. */
@@ -533,12 +565,16 @@ class Linker {
       queue.push({ file, ids: u.ids, makes: u.makes });
     };
 
+    const body = seed === null ? this.bodies.get(start) : undefined;
     if (seed === null) {
-      topLevel.add(start);
-      const f = this.project.files.get(start)!;
-      f.units.forEach((u) => activate(start, u));
-      // Whatever class the screen itself names (`extends GetView<LoginController>`) starts with it.
-      queue.push({ file: start, ids: f.ids, makes: f.ids });
+      for (const file of body ? [start, body] : [start]) {
+        topLevel.add(file);
+        out.files.add(file);
+        const f = this.project.files.get(file)!;
+        f.units.forEach((u) => activate(file, u));
+        // Whatever class the screen itself names (`extends GetView<LoginController>`) starts with it.
+        queue.push({ file, ids: f.ids, makes: f.ids });
+      }
     } else {
       queue.push({ file: start, ids: seed, makes: seed });
     }
@@ -548,7 +584,7 @@ class Linker {
       const { size } = this.known(item.ids);
       for (const { file, names, makes } of this.hits(item.file, item.ids, item.makes, done)) {
         // Another screen is a node of its own. Its data belongs to it, not to whoever links there.
-        if (file !== start && this.screens.has(file)) continue;
+        if (file !== start && file !== body && this.screens.has(file)) continue;
         const before = activeUnits.get(file)?.size ?? 0;
         const index = this.unitIndex.get(file)!;
         // The order decides what still fits into the budget, and which place in the code an arrow names.
@@ -678,7 +714,7 @@ class Linker {
         }
       }
     };
-    walk(screen, null, 0);
+    walk(this.bodies.get(screen) ?? screen, null, 0);
     return pickWire(out);
   }
 
@@ -724,7 +760,46 @@ class Linker {
     if (ref.text !== undefined) return ref.text;
     const full = ref.constant!;
     const last = full.split('.').pop()!;
-    return f.constants[full] ?? this.constants.get(full) ?? f.constants[last] ?? this.constants.get(last) ?? undefined;
+    // Own ones only: every object also has a `toString`.
+    const here = (name: string) => (Object.hasOwn(f.constants, name) ? f.constants[name] : undefined);
+    return here(full) ?? this.constants.get(full) ?? here(last) ?? this.constants.get(last) ?? undefined;
+  }
+
+  // ---------- an API outside of the project ----------
+
+  /** Set when the project only calls a backend and does not have one. */
+  private api: FlowGraph['api'];
+
+  private findApi(routes: number): FlowGraph['api'] {
+    let calls = 0;
+    const hosts: string[] = [];
+    for (const f of this.project.files.values()) {
+      calls += f.calls.length;
+      for (const [name, value] of Object.entries(f.constants)) {
+        if (!/(?:base|api|server|backend)\w*(?:ur[li]|host|endpoint|domain)$|^(?:base|api)$/i.test(name) || !/^https?:/.test(value)) continue;
+        const { host } = parseUrl(value);
+        if (host && !host.includes('*')) hosts.push(host);
+      }
+    }
+    if (!calls || routes * CALLS_PER_ROUTE > calls) return undefined;
+    const host = sharedHost(hosts);
+    return host ? { host } : {};
+  }
+
+  /** One box per service, except for the app's own API: that one is split by topic (groups.ts). */
+  private groupApi(nodes: FlowNode[]): void {
+    const all = nodes.filter((n) => n.kind === 'api' && n.method !== 'CALL');
+    const count = new Map<string, number>();
+    for (const n of all) count.set(n.sub, (count.get(n.sub) ?? 0) + 1);
+    const [top] = [...count].filter(([host]) => host).sort((a, b) => b[1] - a[1]);
+    // Calls without a host go to the app's own API, so then the most used host is somebody else's.
+    if (this.api && !this.api.host && !count.has('') && top?.[1] > ONE_HOST) this.api = { host: top[0] };
+    for (const n of all) {
+      if (!n.sub) n.sub = this.api?.host ?? '';
+      else if (n.sub !== this.api?.host) n.group = n.sub;
+    }
+    // A server the code names, but that no screen calls.
+    if (this.api?.host && !all.some((n) => n.sub === this.api!.host)) this.api = {};
   }
 
   private linkData(id: string, r: Reached): void {
@@ -750,8 +825,10 @@ class Linker {
   private callTarget(file: string, fact: Fact<'calls'>, routes: RouteIndex, callables: Map<string, FlowNode>): FlowNode | undefined {
     const text = this.text(fact.url, this.project.files.get(file)!);
     if (text === undefined) return undefined;
+    // A constant of the same name that is no path: `endpoint = 'Unknown'`.
+    if (fact.url.text === undefined && !text.includes('/') && /[A-Z\s]/.test(text) && !fact.callable) return undefined;
     if (fact.callable) {
-      return callables.get(text) ?? this.node({ id: `miss:CALL ${text}`, lane: 'be', kind: 'missing', label: text, method: 'CALL', sub: 'no code found', group: 'Not found', file: '', line: 0 });
+      return callables.get(text) ?? this.node({ id: `miss:CALL ${text}`, lane: 'be', label: text, method: 'CALL', file: '', line: 0, ...(this.api ? { kind: 'api', sub: 'cloud function', group: 'Cloud functions' } : { kind: 'missing', sub: 'no code found', group: 'Not found' }) });
     }
     const url = parseUrl(text);
     if (url.segments.length === 0 && !url.host) return undefined;
@@ -763,12 +840,13 @@ class Linker {
         bestRoute(fact.method, url.segments, routes.byParam.get(url.segments.length) ?? [])
       : undefined;
     if (route) return route.node;
+    const label = pathString(url.segments.map((s) => (s === '*' ? ':id' : s)));
     if (url.host && url.host !== '*') {
+      if (this.api) return this.node({ id: `api:${fact.method} ${url.host}${label}`, lane: 'be', kind: 'api', label, method: fact.method, sub: url.host, file: '', line: 0 });
       return this.node({ id: `ext:${url.host}`, lane: 'be', kind: 'external', label: url.host, sub: 'third-party API', group: 'External APIs', file: '', line: 0 });
     }
     if (!last) return undefined;
-    const label = pathString(url.segments.map((s) => (s === '*' ? ':id' : s)));
-    return this.node({ id: `miss:${fact.method} ${label}`, lane: 'be', kind: 'missing', label, method: fact.method, sub: 'no code found', file: '', line: 0 });
+    return this.node({ id: `miss:${fact.method} ${label}`, lane: 'be', label, method: fact.method, file: '', line: 0, ...(this.api ? { kind: 'api', sub: '' } : { kind: 'missing', sub: 'no code found' }) });
   }
 
   private indexNavigation() {
@@ -889,7 +967,7 @@ export function applyAiLinks(graph: FlowGraph, links: AiLink[]): FlowGraph {
     const from = ids.get(link.from);
     const to = ids.get(link.to);
     if (!from || !to || from === to) continue;
-    if (from.kind === 'missing') {
+    if (from.kind === 'missing' || from.kind === 'api') {
       edges = edges.map((e) => (e.to === from.id ? { ...e, to: to.id, source: 'ai' as const, why: link.why } : e));
       nodes = nodes.filter((n) => n !== from);
       ids.delete(from.id);

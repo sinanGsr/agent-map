@@ -15,7 +15,7 @@ const sameList = (a?: object[], b?: object[]) => a === b || (a?.length === b?.le
 const sameEdge = (a: FlowEdge, b: FlowEdge) => a.from === b.from && a.to === b.to && a.kind === b.kind && a.op === b.op && a.source === b.source;
 
 export function sameDrawing(a: FlowGraph, b: FlowGraph): boolean {
-  return a.nodes.length === b.nodes.length && a.edges.length === b.edges.length && a.roots.length === b.roots.length &&
+  return a.nodes.length === b.nodes.length && a.edges.length === b.edges.length && a.roots.length === b.roots.length && a.api?.host === b.api?.host && !a.api === !b.api &&
     a.roots.every((r, i) => r.key === b.roots[i].key && r.stack === b.roots[i].stack) &&
     a.edges.every((e, i) => sameEdge(e, b.edges[i])) && a.nodes.every((n, i) => sameNode(n, b.nodes[i]));
 }

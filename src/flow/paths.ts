@@ -34,6 +34,16 @@ export function parseUrl(raw: string): UrlPath {
   return { host, segments };
 }
 
+/** One name for the hosts of a base URL: the host itself, or what "dev-api.x.com" and "api.x.com" share. */
+export function sharedHost(hosts: string[]): string | undefined {
+  const [first, ...rest] = [...new Set(hosts)].map((h) => h.toLowerCase().split('.').reverse());
+  if (!first) return undefined;
+  let same = first.length;
+  for (const h of rest) while (h.slice(0, same).join('.') !== first.slice(0, same).join('.')) same--;
+  // "com" or "co.uk" is not a name.
+  return !rest.length || (same >= 2 && first[1].length > 3) ? first.slice(0, same).reverse().join('.') : undefined;
+}
+
 export const pathString = (segments: string[]) => '/' + segments.join('/');
 
 /**

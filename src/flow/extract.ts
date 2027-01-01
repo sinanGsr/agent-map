@@ -4,12 +4,15 @@
 import { anchored, callArgs, clean, identifiers, lineCounter, matchBracket, receiverStart, wordStart, type Cleaned, type Lang } from './text';
 import type { FlowOp } from '../shared/flow';
 import { extractColumns, type ColumnFact } from './columns';
+import { rtkEndpoints, type RtkEndpoint } from './rtkQuery';
 import { extractWire, type WireFact } from './wire';
 
 /** A function, method or top-level value. Links are traced unit by unit, not file by file: otherwise a
  *  screen using one function of a big api.ts would seem to call every endpoint in it. */
 export interface Unit {
   name: string;
+  /** Other names that lead here: the hooks RTK Query makes of an endpoint. */
+  also?: string[];
   start: number;
   end: number;
   ids: string[];
@@ -67,6 +70,8 @@ export interface FileFacts {
   fileRoute?: string;
   /** JS: has a default export, as every page of a file-based router does. */
   hasDefault: boolean;
+  /** JS: the default export is that of another file, `export { default } from '@/screens/Login'`. `name`: when it has one there. */
+  defaultFrom?: { spec: string; name?: string };
   /** Widget / view classes that look like a whole screen (Dart, Kotlin, Swift). */
   screenClasses: { name: string; line: number }[];
   /** Visible UI pieces, and where the file uses other components: together they make the preview of a screen. */
@@ -128,6 +133,13 @@ export function extract(src: string, lang: Lang): FileFacts {
   }
   imports(c, f);
   units(c, f);
+  const endpoints = lang === 'js' ? rtkEndpoints(c.code, c.mask) : [];
+  if (endpoints.length) {
+    // Each endpoint is a unit, and the createApi(…) around them is none: using one is not using all.
+    f.units = f.units.filter((u) => !endpoints.some((e) => u.start < e.end && e.start < u.end));
+    f.units.push(...endpoints.map((e): Unit => ({ name: e.name, also: e.hooks, start: e.start, end: e.end, ids: identifiers(c.mask.slice(e.start, e.end)), makes: [], auto: false })));
+    f.units.sort((a, b) => a.start - b.start);
+  }
   classes(c, f, line);
   // Dart: class R { static const login = '/login' }. JS: const COL = { members: 'members' }.
   const owners = [...matches(/^(?:export\s+)?(?:abstract\s+|final\s+)*(?:class|enum|object|const)\s+(\w+)[^{;\n]*\{/gm, c.mask)].map((m) => ({
@@ -139,8 +151,10 @@ export function extract(src: string, lang: Lang): FileFacts {
     const owner = owners.find((o) => o.start < m.index && m.index < o.end);
     if (owner) f.constants[`${owner.name}.${m[1]}`] ??= value;
   }
+  // const API_URL = process.env.API_URL || 'https://…'
+  for (const m of matches(/\b(\w+)\s*=\s*\(?\s*(?:process\.env|import\.meta\.env)[\w.]*\s*(?:\|\||\?\?)\s*['"](https?:[^'"\n]{1,160})['"]/g, c.code)) f.constants[m[1]] ??= m[2];
   routes(c, f, line);
-  calls(c, f, line);
+  calls(c, f, line, endpoints);
   stores(c, f, line);
   modelOps(c, f, line);
   tableParams(c, f, line);
@@ -471,7 +485,7 @@ const METHOD_ANCHOR = new RegExp(`\\.\\s*(?:${VERBS}|getUri|postUri)[(<]`, 'g');
 const FETCH_CALL = new RegExp(`(?<![<\\w])(\\w*(?:fetch|request|axios|api|http)\\w*)(?:<[^()]{0,240}>)?\\(\\s*${URI}${PLUS}(?:${STR}|((?:[A-Z]\\w*\\.)+\\w+))`, 'iy');
 const FETCH_ANCHOR = /fetch|request|axios|api|http/gi;
 
-function calls(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
+function calls(c: Cleaned, f: FileFacts, line: (p: number) => number, endpoints: RtkEndpoint[]): void {
   const { code, mask } = c;
   const inRoute = (pos: number) => f.routes.some((r) => r.pos <= pos && pos < r.pos + 12);
   const seen = new Set<number>();
@@ -480,6 +494,7 @@ function calls(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
     seen.add(pos);
     f.calls.push({ pos, line: line(pos), method, url, callable });
   };
+  for (const e of endpoints) for (const { pos, method, url } of e.calls) f.calls.push({ pos, line: line(pos), method, url: { text: url } });
   if (f.lang !== 'go' && f.lang !== 'php') {
     // api.get('/x'), http.post(Uri.parse('$base/x')), dio.get(Endpoints.login)
     for (const m of anchored(METHOD_CALL, METHOD_ANCHOR, receiverStart, code)) {
@@ -717,6 +732,18 @@ function sqlTables(code: string, f: FileFacts, line: (p: number) => number): voi
 
 // ---------- navigation ----------
 
+/** A page that is only a door: `export { default } from './Login'`, or the import and `export default Login`. */
+function defaultFrom(c: Cleaned, f: FileFacts): FileFacts['defaultFrom'] {
+  const again = /\bexport\s*\{([^}]*)\}\s*from\s*['"]([^'"\n]+)['"]/g;
+  for (const m of matches(again, c.code)) {
+    const name = /(?:\b(\w+)\s+as\s+)?\bdefault\s*(?:,|$)/.exec(m[1].trim());
+    if (name) return { spec: m[2], name: name[1] === 'default' ? undefined : name[1] };
+  }
+  const name = /\bexport\s+default\s+(\w+)\s*;?\s*$/m.exec(c.mask)?.[1];
+  const spec = name && Object.hasOwn(f.bindings, name) ? f.bindings[name] : undefined;
+  return spec ? { spec, name } : undefined;
+}
+
 function navigation(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
   const { code, mask } = c;
   const nav = (pos: number, target: Ref) => {
@@ -728,7 +755,8 @@ function navigation(c: Cleaned, f: FileFacts, line: (p: number) => number): void
   };
 
   if (f.lang === 'js') {
-    f.hasDefault = /\bexport\s+(?:default\b|\{[^}]*\bas\s+default\b)/.test(mask);
+    f.hasDefault = /\bexport\s+(?:default\b|\{[^}]*\bdefault\s*[,}])/.test(mask);
+    f.defaultFrom = defaultFrom(c, f);
     const own = /\bcreate(?:Lazy)?FileRoute\(\s*['"]([^'"\n]*)['"]/.exec(code);
     if (own && /\bcomponent\s*:/.test(mask)) f.fileRoute = own[1];
     for (const m of matches(/<(?:\w+\.)?(Screen|Route)\b/g, mask)) {
@@ -755,7 +783,7 @@ function navigation(c: Cleaned, f: FileFacts, line: (p: number) => number): void
       f.bindings[name] = m[4];
       f.navDefs.push({ key: { text: m[1] ?? m[2] ?? m[3] }, components: [name], path: true });
     }
-    for (const m of matches(new RegExp(`\\b(?:navigate|navigation\\??\\.(?:navigate|push|replace)|router\\.(?:push|replace)|redirect|history\\.push)\\(\\s*${ARG}`, 'g'), code)) nav(m.index, refOf(m, 1));
+    for (const m of matches(new RegExp(`\\b(?:navigate|navigation\\??\\.(?:navigate|push|replace)|router\\.(?:push|replace)|redirect|history\\.push)\\(\\s*(?:\\{\\s*pathname:\\s*)?${ARG}`, 'g'), code)) nav(m.index, refOf(m, 1));
     for (const m of matches(new RegExp(`\\b(?:href|to)=\\{?\\s*${ARG}`, 'g'), code)) nav(m.index, refOf(m, 1));
     for (const m of matches(/\breset\(\s*\{[\s\S]{0,120}?name:\s*['"](\w+)['"]/g, code)) nav(m.index, { text: m[1] });
   } else if (f.lang === 'dart') {
