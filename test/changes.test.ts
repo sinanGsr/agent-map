@@ -99,6 +99,23 @@ describe('the text before Claude', () => {
     expect(t.list()).toHaveLength(1);
   });
 
+  it('is unknown when one line without an end is left, because nothing tells the line ends of the others', async () => {
+    for (const more of [{}, { originalFile: 'one\ntwo\n' }]) {
+      const t = setup({ [A]: 'x' }); // was "one\r\ntwo\r\n"
+      t.c.start('t1', 'Edit', A);
+      t.end('t1', [hunk(1, '-one', '-two', '+x', '\\ No newline at end of file')], more);
+      expect(t.list()[0].stuck).toContain('not certain');
+    }
+  });
+
+  it('lists an edit that only took the newline at the end, also when we looked too late', async () => {
+    const t = setup({ [A]: 'one\ntwo' });
+    t.c.start('t1', 'Edit', A);
+    t.end('t1', [hunk(1, ' one', '-two', '+two', '\\ No newline at end of file')]);
+    await t.discard();
+    expect(t.text()).toBe('one\ntwo\n');
+  });
+
   it('contains what the user typed while Claude waited for permission', async () => {
     const t = setup({ [A]: 'one\ntwo\nthree\n4\n5\n6\n' });
     t.c.start('t1', 'Edit', A);
@@ -477,5 +494,32 @@ describe('a change made by a command', () => {
     expect(t.asked).toEqual([['a.ts']]);
     expect(t.list()[1].stuck).toContain('not certain');
     expect(t.text('/ws/b.ts')).toBe('2\n');
+  });
+
+  it('does not bring back what the user discarded, when a command changes the file after that', async () => {
+    const t = setup({ [A]: 'one\ntwo\nthree\n' });
+    t.c.baseline();
+    t.edit('t1', 'one\n2\nthree\n', TWO);
+    t.c.turnEnd();
+    await t.discard();
+    // A background task wakes Claude up: no new message, so still the same baseline.
+    t.put('one\ntwo\nthree\nfour\n');
+    t.c.command(A, stateOf(bytes('one\ntwo\nthree\n')), false);
+    t.c.turnEnd();
+    await t.discard();
+    expect(t.text()).toBe('one\ntwo\nthree\n');
+  });
+
+  it('still goes back to the first text after discard and undo', async () => {
+    const t = setup({ [A]: 'one\ntwo\nthree\n' });
+    t.c.baseline();
+    t.edit('t1', 'one\n2\nthree\n', TWO);
+    t.c.turnEnd();
+    await (await t.discard())!.undo();
+    t.put('one\n2\nthree\nfour\n');
+    t.c.command(A, stateOf(bytes('one\ntwo\nthree\n')), false);
+    t.c.turnEnd();
+    await t.discard();
+    expect(t.text()).toBe('one\ntwo\nthree\n');
   });
 });

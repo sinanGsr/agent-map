@@ -1,5 +1,8 @@
 // The flow map: what the analyzer produces, and the messages between the flow panel and its webview.
 // Keep this file free of runtime imports so both sides can use it.
+import type { Commit } from '../model/gitLog';
+import type { LostCall } from '../model/lostCalls';
+import type { PromptMove, PromptPlace } from '../model/promptSteps';
 import type { ChatFromWebview, ChatToWebview } from './chat';
 import type { FileState, TrailStep } from './messages';
 
@@ -104,6 +107,21 @@ export interface AiLink {
   why: string;
 }
 
+/** A repository of the map, for the small graph in the corner. */
+export interface GitRepo {
+  name: string;
+  branch?: string;
+  /** Against the server, as of the last fetch. Missing: this branch is not on a server. */
+  ahead?: number;
+  behind?: number;
+  /** Files with changes that are not committed. */
+  changed: number;
+  /** Their keys, as far as they are in a folder of the map. */
+  uncommitted: string[];
+  /** Newest first. `files` are file keys, `fileCount` counts all of them. */
+  commits: (Omit<Commit, 'files'> & { files: string[]; fileCount: number })[];
+}
+
 export type FlowToWebview =
   | { type: 'graph'; graph: FlowGraph; aiLinks: number }
   | {
@@ -117,10 +135,17 @@ export type FlowToWebview =
       trail: TrailStep[];
       /** Claude's work outside the chat is followed too. Missing: not known yet. */
       recording?: boolean;
+      /** Which prompt this is, and whether there are others to go to. */
+      prompt?: PromptPlace;
     }
   /** Show what depends on a file (from the editor or the Explorer). */
   | { type: 'impactFile'; file: string }
   | { type: 'busy'; text: string | null }
+  | { type: 'git'; repos: GitRepo[] }
+  /** Calls that matched a route before Claude's work, and match none now. */
+  | { type: 'lostCalls'; calls: LostCall[] }
+  /** Screens the user has tested, and whose code is still the same. */
+  | { type: 'tested'; screens: string[] }
   /** The scan failed. Cleared by the next graph. */
   | { type: 'failed' }
   | ChatToWebview;
@@ -135,4 +160,11 @@ export type FlowFromWebview =
   /** Open the page for reporting a project the map cannot read. */
   | { type: 'reportProject' }
   | { type: 'clearAi' }
+  | { type: 'prompt'; go: PromptMove }
+  /** Show a file next to how it was in the last commit. */
+  | { type: 'compare'; file: string }
+  | { type: 'test'; screen: string; done: boolean }
+  | { type: 'dismissLost' }
+  /** Put a card into the text box of the chat, without sending anything. `file`: where its code is. */
+  | { type: 'askClaude'; name: string; file?: string }
   | ChatFromWebview;

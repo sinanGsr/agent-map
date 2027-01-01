@@ -14,6 +14,8 @@ const TAIL = 64 * 1024;
 const MAX_TRANSCRIPT = 4 * 1024 * 1024;
 const MAX_ITEMS = 200;
 const TITLE_MAX = 90;
+/** Claude Code writes this down as a message of the user when they press Stop. */
+const INTERRUPTED = '[Request interrupted by user';
 const ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 /** `dir`: the real path of the folder Claude Code runs in. */
@@ -26,7 +28,9 @@ export async function pastChats(dir: string): Promise<ChatPast[]> {
   const files = await Promise.all(names.map(async (n) => ({ n, at: (await stat(path.join(folder, n)).catch(() => undefined))?.mtimeMs ?? 0 })));
   files.sort((a, b) => b.at - a.at);
   const chats = await Promise.all(files.slice(0, MAX_SESSIONS).map(async ({ n, at }) => {
-    const title = titleOf(await part(path.join(folder, n), 'ends').catch(() => ''));
+    const file = path.join(folder, n);
+    // A picture in the first message can be longer than the piece that is normally enough.
+    const title = titleOf(await part(file, 'ends').catch(() => '')) || titleOf(await part(file, 'head').catch(() => ''));
     return title ? [{ id: n.slice(0, -6), title, at }] : []; // nothing was ever asked in it
   }));
   return chats.flat();
@@ -38,11 +42,12 @@ export async function loadChat(dir: string, id: string, env: ToolEnv, prefix: st
 }
 
 /** 'ends': the beginning and the end, enough for a title. The cut lines in between do not parse and are skipped. */
-async function part(file: string, what: 'ends' | 'tail'): Promise<string> {
+async function part(file: string, what: 'ends' | 'head' | 'tail'): Promise<string> {
   const f = await open(file, 'r');
   try {
     const { size } = await f.stat();
     if (what === 'tail') return await read(f, Math.max(0, size - MAX_TRANSCRIPT), Math.min(size, MAX_TRANSCRIPT));
+    if (what === 'head') return size <= HEAD + TAIL ? '' : await read(f, 0, Math.min(size, MAX_TRANSCRIPT)); // a short one was read completely
     if (size <= HEAD + TAIL) return await read(f, 0, size);
     return `${await read(f, 0, HEAD)}\n${await read(f, size - TAIL, TAIL)}`;
   } finally {
@@ -91,8 +96,12 @@ export function promptOf(m: Json): { text: string; images: number } | undefined 
   const raw = str(content) ?? blocks.map((b) => (b.type === 'text' ? str(b.text) ?? '' : '')).join('\n');
   const command = /<command-name>([^<]*)<\/command-name>/.exec(raw);
   if (command) return { text: `${command[1]} ${/<command-args>([^<]*)<\/command-args>/.exec(raw)?.[1] ?? ''}`.trim(), images: 0 };
+  // A command typed after "!". Its output comes as a message of the user too.
+  const shell = /^\s*<bash-input>([\s\S]*?)<\/bash-input>/.exec(raw);
+  if (shell) return { text: `! ${shell[1].trim()}`, images: 0 };
   // What the editor or Claude Code added around the prompt was not typed by the user.
-  const text = raw.replace(/<(ide_\w+|system-reminder|local-command-\w+|task-notification)>[\s\S]*?<\/\1>/g, '').trim();
+  const text = raw.replace(/<(ide_\w+|system-reminder|local-command-\w+|bash-std\w+|task-notification)>[\s\S]*?<\/\1>/g, '').trim();
+  if (text.startsWith(INTERRUPTED)) return undefined;
   const images = blocks.filter((b) => b.type === 'image').length;
   return text || images ? { text, images } : undefined;
 }

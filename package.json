@@ -2,7 +2,7 @@
   "name": "agent-map",
   "displayName": "Agent Map: Codebase Visualization",
   "description": "Your codebase as a live architecture diagram, from database to backend to screens. See what Claude Code changes and what a change may break.",
-  "version": "0.0.14",
+  "version": "0.0.17",
   "publisher": "codeDemolish",
   "author": "codeDemolish",
   "license": "MIT",
@@ -107,8 +107,19 @@
       },
       {
         "command": "agentMap.manageHidden",
-        "title": "Hidden Folders…",
+        "title": "Hidden Files and Folders…",
         "category": "Agent Map"
+      },
+      {
+        "command": "agentMap.compare",
+        "title": "Compare with Last Commit",
+        "category": "Agent Map"
+      },
+      {
+        "command": "agentMap.compareStep",
+        "title": "Compare with Last Commit",
+        "category": "Agent Map",
+        "icon": "$(diff)"
       },
       {
         "command": "agentMap.showAllHidden",
@@ -189,7 +200,18 @@
           "group": "navigation"
         }
       ],
+      "view/item/context": [
+        {
+          "command": "agentMap.compareStep",
+          "when": "view == agentMap.changeSets && viewItem == changedStep",
+          "group": "inline"
+        }
+      ],
       "commandPalette": [
+        {
+          "command": "agentMap.compareStep",
+          "when": "false"
+        },
         {
           "command": "agentMap.selectChangeSet",
           "when": "false"
@@ -201,6 +223,14 @@
         {
           "command": "agentMap.hideFolderFromMap",
           "when": "false"
+        },
+        {
+          "command": "agentMap.manageHidden",
+          "when": "workspaceFolderCount != 0"
+        },
+        {
+          "command": "agentMap.showAllHidden",
+          "when": "workspaceFolderCount != 0"
         }
       ],
       "webview/context": [
@@ -217,6 +247,21 @@
         {
           "command": "agentMap.manageHidden",
           "when": "webviewId == 'agentMap'",
+          "group": "2_manage@1"
+        },
+        {
+          "command": "agentMap.hideFromMap",
+          "when": "webviewId == 'agentMapFlow' && agentMapKey",
+          "group": "1_hide@1"
+        },
+        {
+          "command": "agentMap.hideFolderFromMap",
+          "when": "webviewId == 'agentMapFlow' && agentMapFolderKey",
+          "group": "1_hide@2"
+        },
+        {
+          "command": "agentMap.manageHidden",
+          "when": "webviewId == 'agentMapFlow' && agentMapCard",
           "group": "2_manage@1"
         }
       ],

@@ -1,6 +1,6 @@
 // RTK Query describes an API as data: `getMe: build.query({ query: () => '/users/me' })`. The screens never see that
 // name, only a hook made from it, `useGetMeQuery`. This finds the endpoints, their addresses and those hooks.
-import { matchBracket } from './text';
+import { matchBracket, whole } from './text';
 
 export interface RtkEndpoint {
   name: string;
@@ -49,8 +49,9 @@ function request(code: string, mask: string, open: number, end: number): RtkEndp
   const body = code.slice(start, stop);
   const named = new RegExp(`\\burl\\s*:\\s*(?:[\\w.]+\\s*\\+\\s*)?${TEXT}`).exec(body);
   const found = named ?? new RegExp(`(?:=>|\\breturn\\b)[\\s(]*${TEXT}`).exec(body);
-  const raw = found && (found[1] ?? found[2] ?? found[3]);
-  if (!raw) return [];
+  const text = found && (found[1] ?? found[2] ?? found[3]);
+  if (!text) return [];
+  const raw = whole(body, mask.slice(start, stop), text, found.index + found[0].length);
   // `users/me` is fine here: the base address is put in front of it.
   const url = /^(?:https?:|\/|\$)/.test(raw) ? raw : `/${raw}`;
   const how = /\bmethod\s*:([^,}]*)/.exec(body);

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.0.17
+- **Search finds what you see:** a text on a button or a field, a column of a table, or a file name, not only the names of cards
+- **Ask Claude about this:** a button in the details of a card puts the card and its file into the text box of the chat. Nothing is sent until you do
+- **Changed files that are not on the map are listed** below the screens a commit or a prompt may affect: settings, tests, migrations. Click one to compare or open it
+- "3 calls without a backend match" can be clicked. "What may this prompt break?" now says that it is about the prompt shown on the map. The help (?) lists the newer functions
+- **Keep and discard are more careful:** a file is no longer thrown away after only the case of its name was changed, or when a command moved it out of an ignored folder. What you discarded does not come back with a later discard, line ends are kept or the file says "not certain", links are not overwritten, and scripts can still be started after they were brought back
+- **More routes and arrows are right:** prefixes of routers (Express, Fastify, FastAPI, Flask, Django), nested routes of React Router and go_router, NestJS repositories, Django class views. `'/boats/' + id` no longer goes to `/boats`, and a project in a folder called `app` no longer shows its helpers as screens. On some projects the links you let your AI find, and the ticks, have to be made once more
+- Fixed: the map said "finished" while an agent in the background still worked, `/model` and other local commands counted as work, and the last files a command changed could be missing
+- Fixed: the chat could be stopped while a background task worked, or stay "busy" after Claude had ended
+- Fixed: many small things on the map, such as marks that came back after "Reset view", buttons cut off on a narrow map, lost keyboard focus and hard to read colors in the light high contrast theme
+
+## 0.0.16
+- **Warns about calls that lost their route:** when Claude is done and a screen calls an address that matched a route before, the status bar says "2 calls no longer match a route". Click it to see which screens, what they call and what they matched before. For projects with their backend on the map
+- **Tick off the screens you tested:** "What may Claude's changes break?" has a box for each screen, and the status bar counts them. A tick goes away by itself when the code behind that screen changes again, also if that happened while the editor was closed
+- **From prompt to prompt:** arrows beside the replay slider go to the previous and the next prompt, and "Latest" follows Claude again
+- **Compare with the last commit:** for files with changes that are not committed, in the details of a card, during a replay and in the list of Claude's prompts. Also for what Claude changed in a terminal. Your own uncommitted edits are in the comparison too
+- **Right-click a card to hide its file or folder,** with Undo
+- Fixed: hidden folders came back when a folder around the project was added to the map
+
+## 0.0.15
+- **Git in the corner of the map:** the branch, how far it is from the server, and how many files are not committed. Unfold it for a small graph of the last commits. Click a commit, or "Not committed yet", and the map lights up the screens, routes and tables it is about. It only reads, and it updates by itself
+- **How far a change reaches:** each file in the list of changes says how many screens it may affect. Click the number to see which
+- **Replay shows where the edits are:** small colored marks under the slider
+- **A better hint for a call without a route:** when a route with the same path exists for another method, the details say so
+- Fixed: when the open folder is not a Git repository but holds some, what Claude changed through commands was not shown on the map
+
 ## 0.0.14
 - Fixed: pages that only hand on a screen (`export { default } from '@/screens/Login'`) were missing from the map. So when Claude changed such a screen, the close-up showed a file name instead of the screen
 - **RTK Query:** endpoints made with `createApi` and `injectEndpoints` are on the map, connected to the screens that use their hooks

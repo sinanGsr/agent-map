@@ -3,6 +3,7 @@ import type { AiLink, Column, FlowEdge, FlowGraph, FlowNode, FlowOp, WireItem } 
 import type { FileFacts, Ref, Unit } from './extract';
 import { assignGroups, humanize } from './groups';
 import { assignTableGroups } from './tableGroups';
+import { Mounts } from './mounts';
 import { bestRoute, parseUrl, pathString, sharedHost } from './paths';
 import { Resolver, type Project } from './resolve';
 import { SHARE_FROM, Sight } from './sight';
@@ -261,13 +262,15 @@ class Linker {
     }
 
     for (const [key, f] of this.project.files) {
-      const rel = key.slice(key.indexOf('/') + 1);
+      const rel = this.inPackage(key);
       const base = rel.split('/').pop()!.replace(/\.\w+$/, '');
       if (f.lang === 'js') {
         // 2. File-based routing: Next.js app/ and pages/, SvelteKit, Nuxt.
         const app = /(?:^|\/)(?:app|routes)\/((?:.*\/)?)(?:\+?page)\.(?:[jt]sx?|svelte)$/.exec(rel);
         const pages = /(?:^|\/)pages\/(?!api\/)(.*)\.(?:[jt]sx?|vue)$/.exec(rel);
-        const isNextPages = pages && /(?:^|\/)(?:src\/)?pages\//.test(rel) && !/^_/.test(base);
+        // Hooks and helpers live next to the pages: login/useLogin.ts draws nothing.
+        const draws = !/\.ts$/.test(rel) && (f.hasDefault || !/\.js$/.test(rel));
+        const isNextPages = pages && draws && /(?:^|\/)(?:src\/)?pages\//.test(rel) && !/^_/.test(base);
         let byPlace: string | undefined;
         const route = app ? app[1] : isNextPages ? pages[1].replace(/(?:^|\/)index$/, '') : undefined;
         if (route !== undefined) {
@@ -324,7 +327,8 @@ class Linker {
       return /\/__root\./.test(rel) || (f.fileRoute !== '/' && !segs.length) ? undefined : segs.join('/');
     }
     if (!f.hasDefault) return undefined; // layouts aside, a page always has one; a route that only sends data has none
-    const at = /(?:^|\/)app\/(.+)\.[jt]sx?$/.exec(rel)?.[1];
+    // The folder at the top, not any folder called "app": src/components/app/Logo.tsx is no page.
+    const at = /^(?:(?:apps|packages)\/[^/]+\/)?(?:src\/)?app\/(.+)\.[jt]sx?$/.exec(rel)?.[1];
     if (!at) return undefined;
     const pkg = this.packageOf(key).text;
     if (/"expo-router"\s*:/.test(pkg)) {
@@ -338,6 +342,11 @@ class Linker {
       return segs.filter((s) => !s.startsWith('_') && s !== 'index').map((s) => s.replace(/_$/, '')).join('/');
     }
     return undefined;
+  }
+
+  /** Path from the nearest package.json, or from the root. A project may itself be in a folder called "app" or "pages". */
+  private inPackage(file: string): string {
+    return file.slice(this.packageOf(file).dir.length || file.indexOf('/') + 1);
   }
 
   /** The nearest package.json above a file. */
@@ -364,16 +373,7 @@ class Linker {
   }
 
   private findEndpoints() {
-    // app.use('/api/boats', boatRoutes): prefix by the file the router comes from.
-    const prefixes = new Map<string, string>();
-    for (const [key, f] of this.project.files) {
-      for (const m of f.mounts) {
-        for (const id of m.ids) {
-          const spec = f.bindings[id] ?? (f.lang === 'py' ? f.imports.find((s) => s.endsWith(id)) : id.startsWith('.') ? id : undefined);
-          for (const target of spec ? this.resolver.resolve(key, spec) : []) if (target !== key) prefixes.set(target, m.prefix);
-        }
-      }
-    }
+    const mounts = new Mounts(this.project, this.resolver);
 
     const out: {
       node: FlowNode; file: string; method: string; segments: string[]; callable: boolean;
@@ -393,9 +393,9 @@ class Linker {
     };
 
     for (const [key, f] of this.project.files) {
-      for (const r of f.routes) add(key, r, r.kind === 'http' ? `${prefixes.get(key) ?? ''}/${r.path}` : r.path);
+      for (const r of f.routes) add(key, r, r.kind === 'http' ? mounts.pathOf(key, r) : r.path);
       // Next.js route handlers.
-      const rel = key.slice(key.indexOf('/') + 1);
+      const rel = this.inPackage(key);
       const app = /(?:^|\/)app\/(.*)\/route\.[jt]s$/.exec(rel);
       const pages = /(?:^|\/)pages\/(api\/.*)\.[jt]s$/.exec(rel);
       if (app) {
@@ -403,6 +403,7 @@ class Linker {
         for (const u of f.units) {
           if (/^(GET|POST|PUT|PATCH|DELETE)$/.test(u.name)) add(key, { pos: u.start, end: u.end, line: 1, method: u.name, path, handler: u.ids, kind: 'http' }, path);
         }
+        for (const v of f.verbs ?? []) add(key, { pos: 0, end: 0, line: 1, method: v.method, path, handler: v.name ? [v.name] : [], kind: 'http' }, path);
       } else if (pages) {
         add(key, { pos: 0, end: Infinity, line: 1, method: 'ANY', path: '', handler: f.units.flatMap((u) => u.ids), kind: 'http' }, pages[1].replace(/\/index$/, ''));
       }
@@ -804,6 +805,7 @@ class Linker {
 
   private linkData(id: string, r: Reached): void {
     for (const { file, fact } of r.stores) {
+      if (fact.maybe && !this.prismaTables.has(`${file.split('/')[0]}/${fact.name.text}`)) continue;
       const said = this.text(fact.name, this.project.files.get(file)!)?.replace(/^\//, '').split('/')[0];
       const name = (fact.prisma && this.prismaTables.get(`${file.split('/')[0]}/${said}`)) || said;
       if (name && /^[\w.-]+$/.test(name)) this.edge(id, this.table(name, fact.engine, file, fact.line).id, 'data', fact.op, file, fact.line);

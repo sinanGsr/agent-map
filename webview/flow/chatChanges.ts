@@ -8,6 +8,9 @@ export interface ChangesHost {
   post(msg: ChatFromWebview): void;
   /** Show the change as code, in the place of the map. */
   review(id: string): void;
+  /** Screens the file may affect; 0 when none were found. */
+  reach(file: string): number;
+  showReach(file: string): void;
   /** For screen readers. */
   announce(text: string): void;
   /** The element with the keyboard focus is about to disappear. */
@@ -21,6 +24,7 @@ export interface ChatChanges {
   busy(on: boolean): void;
   /** The file whose change is on show now. */
   shown(id: string | null): void;
+  redraw(): void;
 }
 
 // ---------- pure parts ----------
@@ -153,6 +157,7 @@ export function createChanges(host: ChangesHost): ChatChanges {
     const tag = h('span', { class: 'c-new' });
     const lines = h('span', { class: 'c-count' });
     const open = h('button', { type: 'button', class: 'c-change', onclick: () => host.review(id) }, name, folder, tag, lines);
+    const reach = h('button', { type: 'button', class: 'c-reach', onclick: () => file.file && host.showReach(file.file) });
     const cross = h('button', { type: 'button', class: 'c-mark c-discard', onclick: (e: MouseEvent) => {
       // After the first click the next file moves up under the pointer: a double-click must not take that one too.
       if (e.detail > 1 || busy || file.stuck) return;
@@ -160,7 +165,7 @@ export function createChanges(host: ChangesHost): ChatChanges {
     } }, icon('remove'));
     const tick = h('button', { type: 'button', class: 'c-mark c-keep', onclick: () => host.post({ type: 'chatChangeKeep', ids: [id] }) }, icon('check'));
     return {
-      el: h('li', {}, open, cross, tick),
+      el: h('li', {}, open, reach, cross, tick),
       buttons: [open, cross, tick],
       update(next) {
         file = next;
@@ -174,6 +179,10 @@ export function createChanges(host: ChangesHost): ChatChanges {
         open.title = `Show the change in ${file.name}`;
         if (id === onShow) open.setAttribute('aria-current', 'true');
         else open.removeAttribute('aria-current');
+        const screens = file.file ? host.reach(file.file) : 0;
+        reach.hidden = !screens;
+        reach.textContent = `${screens} ${screens === 1 ? 'screen' : 'screens'}`;
+        describe(reach, `This change may affect ${reach.textContent}. Click to see which`, `${parts.name} may affect ${reach.textContent}: show them`);
         const why = busy ? WAIT : file.stuck;
         describe(cross, why ?? 'Discard this change', `Discard the changes in ${parts.name}`);
         block(cross, !!why);
@@ -252,6 +261,7 @@ export function createChanges(host: ChangesHost): ChatChanges {
     el,
     files: setFiles,
     busy: setBusy,
+    redraw: draw,
     shown(id) {
       if (id === onShow) return;
       onShow = id;

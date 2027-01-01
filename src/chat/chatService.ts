@@ -3,7 +3,7 @@
 // one case only: the user discards a change of Claude, or takes that back (changes.ts decides, `changeHost` writes).
 // Lives as long as the extension, because the webview is torn down whenever its tab is hidden.
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
@@ -381,7 +381,10 @@ export class ChatService implements vscode.Disposable {
     const env = this.toolEnv();
     return {
       read: readState,
-      write: async (abs, bytes) => vscode.workspace.fs.writeFile(vscode.Uri.file(abs), bytes),
+      write: async (abs, bytes, runs) => {
+        await vscode.workspace.fs.writeFile(vscode.Uri.file(abs), bytes);
+        if (runs) chmodSync(abs, statSync(abs).mode | 0o111);
+      },
       trash: async (abs) => vscode.workspace.fs.delete(vscode.Uri.file(abs), { useTrash: true }),
       dirty: (abs) => {
         const real = realPath(abs);
@@ -426,6 +429,10 @@ export class ChatService implements vscode.Disposable {
         this.apply(this.protocol.line(line));
         // Also output outside a turn (a background task) shows that the process is in use.
         if (!this.protocol.busy) this.idleSoon();
+        else if (this.idleTimer) { // a background task woke Claude up: ended now, the work would be lost
+          clearTimeout(this.idleTimer);
+          this.idleTimer = undefined;
+        }
       },
       onExit: (error, notFound) => this.exited(error, notFound),
     });
@@ -624,7 +631,7 @@ export class ChatService implements vscode.Disposable {
         this.posted.fire({ type: 'agentStep', step: e.step });
         break;
       case 'usage':
-        this.setUsage(e.usage);
+        this.setUsage({ ...this.usage, ...e.usage }); // it may name only one of the limits
         break;
       case 'agents':
         this.posted.fire({ type: 'chatAgents', agents: e.agents });
@@ -816,7 +823,9 @@ function readState(abs: string): FileState {
   try {
     const info = statSync(abs);
     if (!info.isFile()) return UNREADABLE;
-    return info.size > TEXT_MAX ? TOO_LARGE : stateOf(readFileSync(abs));
+    if (info.size > TEXT_MAX) return TOO_LARGE;
+    const state = stateOf(readFileSync(abs));
+    return state.kind === 'text' ? { ...state, runs: (info.mode & 0o111) !== 0 } : state;
   } catch (err) {
     const { code } = err as NodeJS.ErrnoException;
     return code === 'ENOENT' || code === 'ENOTDIR' ? { kind: 'missing' } : UNREADABLE;

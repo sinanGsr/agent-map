@@ -1,5 +1,8 @@
-import { describe, expect, it } from 'vitest';
-import { itemsOf, titleOf } from '../src/chat/history';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import * as path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { folderOf, itemsOf, pastChats, titleOf } from '../src/chat/history';
 import { mention, searchFiles } from '../src/chat/mentions';
 import { chatArgs } from '../src/chat/session';
 import type { ToolEnv } from '../src/chat/toolFacts';
@@ -75,9 +78,30 @@ describe('earlier chats', () => {
     ]);
   });
   it('has a title', () => {
+    const typed = { type: 'user', message: { content: '<bash-input>ls</bash-input>' } };
+    const answer = { type: 'user', message: { content: '<bash-stdout>a.ts</bash-stdout><bash-stderr></bash-stderr>' } };
+    expect(itemsOf(lines(typed, answer), env, 'p-')).toMatchObject([{ text: '! ls' }]);
     expect(titleOf(text)).toBe('Add a button');
     expect(titleOf(`${text}\n${lines({ type: 'ai-title', aiTitle: 'Cancel button' })}`)).toBe('Cancel button');
     expect(titleOf('{"type":"mode"}')).toBe('');
+  });
+  it('do not show what Claude Code noted about a stop as words of the user', () => {
+    const stopped = lines(user([{ type: 'text', text: '[Request interrupted by user for tool use]' }]), user('Go on'));
+    expect(itemsOf(stopped, env, 'p-')).toMatchObject([{ kind: 'user', text: 'Go on' }]);
+    expect(titleOf(stopped)).toBe('Go on');
+  });
+  it('are listed also when they begin with a large picture', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'agent-map-'));
+    vi.stubEnv('CLAUDE_CONFIG_DIR', dir);
+    try {
+      mkdirSync(folderOf('/app'), { recursive: true });
+      const picture = { type: 'image', source: { type: 'base64', data: 'A'.repeat(300_000) } };
+      writeFileSync(path.join(folderOf('/app'), '12345678-1234-1234-1234-123456789abc.jsonl'), lines(user([picture, { type: 'text', text: 'Like this' }]), { type: 'assistant', message: { content: [] }, pad: 'x'.repeat(70_000) }));
+      expect((await pastChats('/app')).map((c) => c.title)).toEqual(['Like this']);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true });
+    }
   });
 });
 

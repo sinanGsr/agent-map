@@ -245,7 +245,7 @@ function drizzle(c: Source, add: Add): void {
 }
 
 function typeorm(c: Source, add: Add): void {
-  for (const m of codeMatches(/@Entity\(\s*(?:name\s*=\s*)?\{?\s*(?:name:\s*)?['"](\w+)['"][^)]*\)[\s\S]{0,200}?\bclass\s+\w+[^{;]{0,200}\{/g, c)) {
+  for (const m of codeMatches(/@Entity\(\s*(?:(?:name\s*=\s*)?\{?\s*(?:name:\s*)?['"](\w+)['"][^)]*)?\)[\s\S]{0,200}?\bclass\s+(\w+)[^{;]{0,200}\{/g, c)) {
     const open = m.index + m[0].length - 1;
     const body = c.mask.slice(open, c.ends[open]);
     for (const d of matches(/@(?:Primary|PrimaryGenerated|CreateDate|UpdateDate|DeleteDate|Version|ObjectId)?Column\(/g, body)) {
@@ -272,7 +272,7 @@ function typeorm(c: Source, add: Add): void {
           if (o.key === 'type') type = literal(o.value) ?? type;
         }
       }
-      add(m[1], name, type ?? property[2]);
+      add(m[1] ?? m[2], name, type ?? property[2]);
     }
   }
 }

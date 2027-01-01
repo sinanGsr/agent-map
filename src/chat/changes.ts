@@ -14,8 +14,8 @@ export const TEXT_MAX = 1024 * 1024;
 
 export type FileState =
   | { kind: 'missing' }
-  /** `text` still has its line ends and byte order mark; `bytes` is what gets written back. */
-  | { kind: 'text'; bytes: Uint8Array; text: string }
+  /** `text` still has its line ends and byte order mark; `bytes` is what gets written back. `runs`: a program or script that can be started. */
+  | { kind: 'text'; bytes: Uint8Array; text: string; runs?: boolean }
   /** It exists, but we do not have its text. */
   | { kind: 'opaque'; why: string };
 
@@ -137,6 +137,8 @@ function takenBack(now: FileState, edits: Hunk[][]): FileState | undefined {
   const marked = edits.flat().some((h) => h.lines.some((l) => l[0] === '\\'));
   if (all.at(-1)?.eol === '' && !marked && result.at(-1) !== all.at(-1)) return undefined;
   if (result.slice(0, -1).some((l) => !l.eol)) return undefined;
+  // One line without an end is left: nothing tells which line ends the others had.
+  if (!all.some((l) => l.eol) && result.some((l) => l.eol)) return undefined;
   return textState((now.text.startsWith('\ufeff') ? '\ufeff' : '') + result.map((l) => l.text + l.eol).join(''));
 }
 
@@ -145,8 +147,9 @@ const textState = (text: string): FileState => stateOf(new TextEncoder().encode(
 /** Claude Code's copy of the text, with the line ends and byte order mark the real file has. */
 function likeFile(original: string, file: FileState): FileState | undefined {
   if (file.kind !== 'text' || !original) return undefined;
-  const eol = eolOf(linesOf(file.text));
-  if (!original.includes('\r') && !eol) return undefined;
+  const all = linesOf(file.text);
+  const eol = eolOf(all);
+  if (!original.includes('\r') && (!eol || (original.includes('\n') && !all.some((l) => l.eol)))) return undefined;
   const text = original.includes('\r') ? original : original.replace(/\n/g, eol!);
   return textState((file.text.startsWith('\ufeff') && !text.startsWith('\ufeff') ? '\ufeff' : '') + text);
 }
@@ -188,6 +191,7 @@ function beforeOf(e: ToolEnd, seen: FileState[], now: FileState): FileState | un
   }
   const after = lines(now);
   const fits = (s: FileState) => {
+    if (same(s, now)) return false; // a patch changes something, if only the newline at the end
     const result = s.kind !== 'opaque' && patch(lines(s), hunks);
     // Among repeated lines a text can fit both as "before" and "after". Then only the exact result counts.
     return !!result && (equal(result, after) || !patch(lines(s), hunks, true));
@@ -228,8 +232,8 @@ function onlyClaude(e: ToolEnd, before: FileState, hunks: Hunk[] | undefined, no
 export interface ChangeHost {
   /** Now, and at once: a moment later Claude may have written. */
   read(abs: string): FileState;
-  /** In place, so that the permissions of the file stay. */
-  write(abs: string, bytes: Uint8Array): Promise<void>;
+  /** In place, so that the permissions of the file stay. `runs`: it is gone, and could be started before. */
+  write(abs: string, bytes: Uint8Array, runs: boolean): Promise<void>;
   trash(abs: string): Promise<void>;
   /** Open in the editor with changes that are not saved. */
   dirty(abs: string): boolean;
@@ -292,7 +296,7 @@ export class Changes {
   private discarding = false;
   /** `clock` when the user's last message went out: the state commands are compared with. */
   private base = 0;
-  /** Kept since then. What the user kept is the new "before" of a file. */
+  /** Kept or discarded since then. What the user settled on is the new "before" of a file. */
   private readonly settled = new Map<string, FileState>();
 
   constructor(private readonly host: ChangeHost) {}
@@ -425,6 +429,7 @@ export class Changes {
     }
     // Results can come in another order than the edits: this one was before the one we know.
     if (t.order < p.order && before && p.before && hunks && equal(patch(lines(before), hunks), lines(p.before))) p.before = before;
+    else if (t.order < p.order && !before && !p.chain) p.before = undefined; // we know only the text in between
   }
 
   /** Update the counts, or drop the file when it is again what it was. */
@@ -489,7 +494,7 @@ export class Changes {
       // The question may have been open for a while.
       if (this.refuseDirty(f.p.abs)) continue;
       if (await this.put(f.p.abs, f.had, f.before)) {
-        this.drop(f.p);
+        this.drop(f.p, f.before);
         done.push(f);
       }
     }
@@ -519,7 +524,7 @@ export class Changes {
       return false;
     }
     try {
-      if (next.kind === 'text') await this.host.write(abs, next.bytes);
+      if (next.kind === 'text') await this.host.write(abs, next.bytes, expected.kind === 'missing' && !!next.runs);
       else if (next.kind === 'missing') await this.host.trash(abs);
       else return false;
       return true;
@@ -542,12 +547,12 @@ export class Changes {
     return dirty;
   }
 
-  /** Forget a file. An edit that is running must not take a state from before that as its "before". */
-  private drop(p: Pending): void {
+  /** Forget a file. `state`: what it has now and starts again from. An edit that is running must not take a state from before that as its "before". */
+  private drop(p: Pending, state = p.left): void {
     this.pending.delete(p.abs);
-    this.settled.set(p.abs, p.left);
+    this.settled.set(p.abs, state);
     for (const t of this.open.values()) {
-      if (t.abs === p.abs) t.seen = [...t.seen.filter((s) => s.at > p.at), { state: p.left, at: p.at }];
+      if (t.abs === p.abs) t.seen = [...t.seen.filter((s) => s.at > p.at), { state, at: p.at }];
     }
   }
 

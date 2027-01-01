@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatToWebview } from '../src/shared/chat';
 
-const fake = vi.hoisted(() => ({ sessions: [] as any[], hooked: false, trusted: true, answer: 'Start Claude Code' as string | undefined, asked: [] as string[], docs: [] as any[], info: [] as string[], undo: undefined as undefined | (() => void), trashed: [] as string[], save: (_: any) => {}, touched: [] as any, spans: [] as any[] }));
+const fake = vi.hoisted(() => ({ sessions: [] as any[], hooked: false, trusted: true, answer: 'Start Claude Code' as string | undefined, asked: [] as string[], docs: [] as any[], info: [] as string[], undo: undefined as undefined | (() => void), trashed: [] as string[], save: (_: any) => {}, touched: [] as any, spans: [] as any[], read: undefined as any }));
 
 vi.mock('vscode', () => ({
   EventEmitter: class {
@@ -34,7 +34,7 @@ vi.mock('vscode', () => ({
 vi.mock('../src/sources/claudeCli', async (real) => ({ ...(await real<object>()), knowsOption: async () => true }));
 vi.mock('../src/sources/hooks/installHooks', () => ({ hooksIn: async () => (fake.hooked ? 'x' : undefined) }));
 // Real Git is tested in commandFiles.test.ts; here the clock is a fake one.
-vi.mock('../src/chat/commandFiles', () => ({ Baseline: { take: async () => ({ touched: async (spans: any[]) => ((fake.spans = spans), fake.touched) }) } }));
+vi.mock('../src/chat/commandFiles', () => ({ Baseline: { take: async (_: string[], read: any) => (fake.read = read, { touched: async (spans: any[]) => ((fake.spans = spans), fake.touched) }) } }));
 vi.mock('../src/chat/session', () => ({
   ChatSession: class {
     said: string[] = [];
@@ -219,6 +219,32 @@ describe('ChatService', () => {
     expect(vi.getTimerCount()).toBe(0);
     await t.send('y');
     expect(fake.sessions[1].o.resume).toBe('s1');
+  });
+
+  it('does not end the process while a background task has Claude working again', async () => {
+    const t = setup();
+    await t.send('hi');
+    const s = fake.sessions[0];
+    s.feed(init, result);
+    await vi.advanceTimersByTimeAsync(4 * 60_000);
+    s.feed({ type: 'stream_event', event: { type: 'message_start' } }); // nobody sent a message
+    expect(t.status().busy).toBe(true);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(s.ended).toBeUndefined();
+    s.feed(result);
+    expect(t.status().busy).toBe(false);
+    await vi.advanceTimersByTimeAsync(6 * 60_000);
+    expect(s.ended).toBe('idle');
+  });
+
+  it('keeps the weekly limit when a report names only the other one', async () => {
+    const t = setup();
+    await t.send('hi');
+    const at = Date.now() / 1000 + 9000;
+    const report = (unifiedWindows: object) => fake.sessions[0].feed({ type: 'rate_limit_event', rate_limit_info: { unifiedWindows } });
+    report({ five_hour: { utilization: 0.1, resetsAt: at }, seven_day: { utilization: 0.9, resetsAt: at } });
+    report({ five_hour: { utilization: 0.2, resetsAt: at } });
+    expect((t.chat.snapshot().find((m) => m.type === 'chatUsage') as any).usage).toMatchObject({ fiveHour: { used: 20 }, week: { used: 90 } });
   });
 
   it('starts over with "new chat"', async () => {
@@ -485,6 +511,25 @@ describe('keep or discard', () => {
     s.feed({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 't2', name: 'Bash', input: {} }] } }, result);
     await settle();
     expect(t.texts().join()).toContain('1,234 files');
+  });
+
+  it('brings a deleted script back so that it can still be run', async () => {
+    const t = setup(undefined, dir);
+    const a = path.join(dir, 'a.ts');
+    writeFileSync(a, 'echo hi\n');
+    chmodSync(a, 0o755);
+    await t.send('x');
+    const s = fake.sessions.at(-1);
+    s.feed(init, { type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'rm' } }] } });
+    const before = fake.read(a);
+    rmSync(a);
+    fake.touched = [{ abs: a, before }];
+    s.feed({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1' }] } }, result);
+    await settle();
+    t.chat.handle({ type: 'chatChangeDiscard', ids: (t.chat.snapshot().find((m) => m.type === 'chatChanges') as any).files.map((f: any) => f.id) });
+    await settle();
+    expect(readFileSync(a, 'utf8')).toBe(new TextDecoder().decode(before.bytes));
+    expect(statSync(a).mode & 0o111).toBe(0o111);
   });
 
   it('needs "Discard anyway" for later edits, and saved documents', async () => {

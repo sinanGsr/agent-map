@@ -63,6 +63,7 @@ export class EventsFollower implements vscode.Disposable {
     try {
       stat = await fs.stat(this.file);
     } catch {
+      this.first = false; // no log yet: whatever comes is new, also its first line
       return;
     }
 

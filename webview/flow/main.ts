@@ -1,6 +1,7 @@
 // The flow map webview: state, drawing and input. Cards are plain DOM (crisp text, VS Code theming,
 // keyboard access), lines are one SVG behind them. Nothing runs while nothing changes.
 import type { FlowEdge, FlowFromWebview, FlowGraph, FlowNode, FlowToWebview, Lane } from '../../src/shared/flow';
+import type { LostCall } from '../../src/model/lostCalls';
 import type { ChangedFile } from '../../src/shared/chat';
 import type { FileState } from '../../src/shared/messages';
 import { activityUpTo } from '../replay';
@@ -9,15 +10,20 @@ import type { MapStep } from './agentQueue';
 import { nodesTouched, sharedBy } from './agentTarget';
 import { asStep } from './agentTrail';
 import { createBigMap } from './bigMap';
+import { cardMenu } from './cardMenu';
 import { icon } from './chatIcons';
 import { createChat, type ChatSaved } from './chat';
 import { closeUpOf, type CloseUp } from './closeup';
 import { closeBody, closeSize } from './closeupCards';
 import { arrive, fadeIn, onScreen, sameCloseUp } from './closeupMotion';
-import { fill, h, type Child } from './dom';
+import { fill, h, refill, type Child } from './dom';
+import { createGit, type ShownCommit } from './git';
+import { otherMethod, screensOf, strip } from './hints';
 import { affected, impactOf, nodesOfFile, type Impact } from './impact';
 import { preview, thumbnail } from './preview';
+import { createPromptSteps } from './promptSteps';
 import { createReview } from './review';
+import { search as searchCards } from './search';
 import { curves, FOLD_ABOVE, layout, mainLines, pathThrough, SHOWN_COLUMNS, subgraph, type Box, type Card, type Curve, type Scene } from './layout';
 import { sameDrawing, sameNode, samePlaces } from './sameDrawing';
 import { BIG_ABOVE, isBig, lineStyle, type Level } from './visible';
@@ -38,6 +44,8 @@ interface Saved {
   chat?: ChatSaved;
   /** The map moves along with the AI agent. */
   follow?: boolean;
+  /** The Git graph is unfolded. */
+  git?: boolean;
 }
 declare function acquireVsCodeApi(): { postMessage(m: FlowFromWebview): void; getState(): Saved | undefined; setState(s: Saved): void };
 
@@ -55,7 +63,7 @@ const svg = (tag: string, attrs: Record<string, string | number>) => {
 // ---------- page ----------
 
 const crumbs = h('nav', { id: 'crumbs', 'aria-label': 'Position on the map' });
-const search = h('input', { id: 'search', type: 'search', placeholder: 'Find a screen, route or table ( / )', 'aria-label': 'Find a screen, route or table' });
+const search = h('input', { id: 'search', type: 'search', placeholder: 'Find a screen, button, route… ( / )', 'aria-label': 'Find a screen, route or table' });
 const results = h('div', { id: 'results', hidden: true });
 const allBtn = h('button', { onclick: () => toggleAll() }, 'Show everything');
 const navBtn = h('button', { title: 'Arrows between screens', onclick: () => { showNav = !showNav; save(); render(false); } }, 'Screen arrows');
@@ -73,6 +81,7 @@ const nothing = h('div', { id: 'nothing', hidden: true });
 const SHORTCUTS: [string, string][] = [
   ['Click', 'light up everything a card is connected to'], ['Double-click', 'show only that flow'], ['Drag, scroll', 'move the map'],
   ['Pinch, + and −', 'zoom'], ['/', 'search'], ['Space', 'replay what Claude did'], ['F', 'fit the map'], ['Esc', 'go back'], ['R', 'reset the view'],
+  ['Right-click', 'hide a file or folder'], ['Top left', 'the last commits: click one to see its cards'], ['Status bar', 'what a prompt may break, with a box to tick for each screen you tested'],
 ];
 const help = h('div', { id: 'help', hidden: true },
   h('p', {}, 'Arrows point the way data moves: down is read, up is written. Dashed cards are calls whose backend code was not found.'),
@@ -95,6 +104,11 @@ const chat = createChat({
   post: (m) => vscode.postMessage(m),
   open: (file) => vscode.postMessage({ type: 'open', file, line: 1 }),
   review: (id) => review.open(id),
+  reach: (file) => (graph ? screensOf(graph, file) : 0),
+  showReach: (file) => {
+    review.close();
+    showImpact({ kind: 'file', file });
+  },
   saved: vscode.getState()?.chat ?? {},
   save: (state) => vscode.setState({ ...vscode.getState(), chat: state }),
 });
@@ -136,7 +150,7 @@ let activity: Extract<FlowToWebview, { type: 'activity' }> = { type: 'activity',
 let replayAt: number | null = null;
 let playTimer: number | undefined;
 /** The question being answered: what depends on this node, this file, or everything the agent changed? */
-type ImpactOf = { kind: 'node'; id: string } | { kind: 'file'; file: string } | { kind: 'changes' };
+type ImpactOf = { kind: 'node'; id: string } | { kind: 'file'; file: string } | { kind: 'changes' } | { kind: 'commit'; commit: ShownCommit } | { kind: 'lost' };
 let impactFor: ImpactOf | null = null;
 let impact: Impact | null = null;
 /** While Claude changes code: only the cards it is about, large (closeup.ts). Everything else about the map stays as it was. */
@@ -147,6 +161,12 @@ let closeWork: MapStep[] = [];
 let mapBefore: { camera: typeof camera | null; w: number; h: number } | null = null;
 /** Tables changed in this prompt. The recording knows only files, and those give a table no color. */
 let tableStates = new Map<string, FileState>();
+/** Calls that matched a route before Claude's work, and match none now. */
+let lost: LostCall[] = [];
+/** Screens the user has tested since their code last changed. The host decides, as it knows the files. */
+let tested = new Set<string>();
+/** Files that differ from the last commit: only these can be compared with it. */
+let uncommitted = new Set<string>();
 let busy: string | null = null;
 let failed = false;
 
@@ -196,6 +216,13 @@ const agent = createAgent({
   saveFollow: (follow) => vscode.setState({ ...vscode.getState(), follow }),
 });
 view.append(...agent.layers);
+const git = createGit({
+  show: (commit) => showImpact(commit && { kind: 'commit', commit }),
+  open: saved.git ?? false,
+  saveOpen: (open) => vscode.setState({ ...vscode.getState(), git: open }),
+});
+// First, so that the Tab key gets to it before the cards.
+view.prepend(git.el);
 const big = createBigMap({
   view, cardEls, boxEls, buildCard, buildBox,
   afterCards: () => world.querySelector(':scope > h2')!,
@@ -216,6 +243,7 @@ const nodesNow = () => new Map([...graph!.nodes, ...(closeup?.files ?? [])].map(
 const nodeOf = (id: string) => nodesById.get(id);
 /** The card a node is drawn on: its own, or the box it is folded into. */
 const cardOf = (id: string) => cardsByNode.get(id);
+const nameOf = (n: FlowNode) => `${n.method ? `${n.method} ` : ''}${n.label}`;
 const fileName = (key: string) => key.split('/').pop()!;
 
 // ---------- drawing ----------
@@ -259,7 +287,8 @@ function render(refit: boolean, at?: typeof camera | null): void {
   const same = big.on && isLarge && !refit;
   big.close(same);
   const kept: HTMLElement[] = [];
-  const focused = document.activeElement;
+  // Every card of a small map is built anew. Only for the keyboard: after a click nobody misses the focus.
+  const focused = [...cardEls].find(([, el]) => el === document.activeElement && el.matches(':focus-visible'))?.[0];
   // In the order of the new map, for the Tab key.
   if (same) for (const c of scene.cards) {
     const el = cardEls.get(c.id);
@@ -301,6 +330,8 @@ function render(refit: boolean, at?: typeof camera | null): void {
   sizeTitles();
   drawLines(isLarge);
   if (impactFor) impact = computeImpact();
+  // The card it was about is gone. An open question without an answer would keep the close-up away.
+  if (!impact && impactFor?.kind === 'node') impactFor = null;
   litPath = null; // of the map before; found again below
   drawActivity();
   if (selected && !cardsById.has(selected)) selected = null;
@@ -309,7 +340,7 @@ function render(refit: boolean, at?: typeof camera | null): void {
   drawBar(fold);
   if (refit) fit(at);
   if (isLarge) big.open(scene);
-  if (kept.includes(focused as HTMLElement)) (focused as HTMLElement).focus({ preventScroll: true });
+  if (focused && cardsById.has(focused)) big.element(focused)?.focus({ preventScroll: true });
   agent.rendered(refit);
 }
 
@@ -324,6 +355,8 @@ function buildBox(b: Box): HTMLElement {
 function buildCard(c: Card): HTMLElement {
   const el = c.node ? nodeCard(c.node) : foldedCard(c);
   place(el, c);
+  // VS Code reads this on a right-click and shows the entries of package.json that fit.
+  el.dataset.vscodeContext = JSON.stringify(cardMenu(c.node, c.members));
   el.addEventListener('mouseenter', (e) => {
     // The map slid under a resting pointer: nobody pointed at this card.
     if (e.clientX !== slid?.x || e.clientY !== slid.y) hover(c.id);
@@ -651,28 +684,55 @@ function drawStatus(): void {
   if (!graph) return fill(status, problem || busy || 'Reading the code…');
   const count = (f: (n: FlowNode) => boolean) => graph!.nodes.filter(f).length;
   const missing = count((n) => n.kind === 'missing');
-  fill(status,
+  refill(status,
     problem,
-    !!graph.limit && h('span', { class: 'warn', title: 'To make room, right-click a folder you do not need in the Explorer and choose "Hide from Map"' }, `Too many files: only the first ${graph.limit.toLocaleString()} were read. Hide folders to make room`),
+    !!graph.limit && h('span', { class: 'warn', title: 'To make room, right-click a folder you do not need in the Explorer and choose "Hide from Map", or right-click a card' }, `Too many files: only the first ${graph.limit.toLocaleString()} were read. Hide folders to make room`),
     h('span', {}, graph.api
       ? [[count((n) => n.lane === 'fe'), 'screen'], [count((n) => n.kind === 'api'), 'API endpoint'], [count((n) => n.lane === 'db'), 'table']].filter(([n]) => n).map(([n, what]) => `${n} ${what}${n === 1 ? '' : 's'}`).join(' · ')
       : `${count((n) => n.lane === 'fe')} screens · ${count((n) => n.kind === 'endpoint')} routes · ${count((n) => n.lane === 'db')} tables`),
-    missing > 0 && h('span', { class: 'warn' }, `${missing} ${missing === 1 ? 'call' : 'calls'} without a backend match`),
+    lost.length > 0 && h('span', { class: 'lost' },
+      h('button', { title: 'They matched a route before Claude began. Click to see them', onclick: () => showImpact({ kind: 'lost' }) }, `${lost.length} ${lost.length === 1 ? 'call no longer matches' : 'calls no longer match'} a route`),
+      h('button', { 'aria-label': 'Dismiss this warning', title: 'Dismiss', onclick: () => vscode.postMessage({ type: 'dismissLost' }) }, '×')),
+    missing > 0 && h('button', { class: 'warn', title: 'Click to see them', onclick: () => setFocus({ seeds: graph!.nodes.filter((n) => n.kind === 'missing').map((n) => n.id), title: 'Calls without a backend match' }) }, `${missing} ${missing === 1 ? 'call' : 'calls'} without a backend match`),
     aiLinks > 0 && h('span', { class: 'ailinks' }, `${aiLinks} AI ${aiLinks === 1 ? 'link' : 'links'} `, h('button', { onclick: () => vscode.postMessage({ type: 'clearAi' }) }, 'Remove')),
     busy && h('span', { class: 'busy' }, busy),
     h('span', { class: 'grow' }),
-    changedFiles().length > 0 && h('button', { class: 'text', onclick: () => showImpact({ kind: 'changes' }) }, "What may Claude's changes break?"),
+    changedFiles().length > 0 && h('button', { class: 'text', title: 'The prompt shown on the map. The arrows beside the replay slider go to another one', onclick: () => showImpact({ kind: 'changes' }) }, 'What may this prompt break?', testedOfChanges()),
     activity.label && h('span', { class: `agent${activity.running ? ' running' : ''}`, title: activity.label }, activity.label),
-    h('span', { class: 'key' }, h('i', { class: 'read' }), 'read', h('i', { class: 'edited' }), 'edited', h('i', { class: 'created' }), 'created'),
+    h('span', { class: 'key' }, h('i', { class: 'read' }), 'read', h('i', { class: 'edited' }), 'edited', h('i', { class: 'created' }), 'created',
+      ...(Object.values(activity.files).includes('deleted') ? [h('i', { class: 'deleted' }), 'deleted'] : [])),
   );
 }
+
+/** How far the user is with testing. Worked out only for those who use the boxes: it walks the whole graph. */
+function testedOfChanges(): string {
+  if (!tested.size) return '';
+  const i = impactOf(graph!, [...new Set(changedFiles().flatMap((f) => nodesOfFile(graph!, f)))]);
+  const screens = graph!.nodes.filter((n) => n.lane === 'fe' && (i.source.has(n.id) || i.via.has(n.id)));
+  const done = screens.filter((n) => tested.has(n.id)).length;
+  return done ? ` ${done} of ${screens.length} tested` : '';
+}
+
+const compareWith = (file: string) => vscode.postMessage({ type: 'compare', file });
+/** Changed since the last commit, and run by this card. What the chat changed has a button of its own. */
+const uncommittedOf = (n: FlowNode) => {
+  const own = new Set(changesOf(n).map((f) => f.file));
+  return [...uncommitted].filter((f) => !own.has(f) && (f === n.file || nodesTouched(graph!, f).includes(n.id))).sort((a, b) => Number(b === n.file) - Number(a === n.file)).slice(0, 3);
+};
 
 /** Waiting changes in the code of a card. More than a few would push everything else out of the panel. */
 const changesOf = (n: FlowNode) => changed.filter((f) => f.file && (f.file === n.file || nodesTouched(graph!, f.file).includes(n.id))).slice(0, 3);
 
+/** What the details panel is about. */
+let detailsOf = '';
 function drawDetails(): void {
   const n = selected ? nodeOf(selected) : undefined;
   details.hidden = !n && !impact;
+  const i = impactFor;
+  const about = n ? n.id : i ? `${i.kind} ${i.kind === 'node' ? i.id : i.kind === 'file' ? i.file : i.kind === 'commit' ? `${i.commit.repo} ${i.commit.hash}` : ''}` : '';
+  // Something else begins at the top. The same, drawn again, stays where it was scrolled to.
+  if (about !== detailsOf) details.scrollTop = 0;
+  detailsOf = about;
   if (!n && impact) return drawImpact(impact);
   if (!n || !graph) return;
   const row = (e: FlowEdge, otherId: string) => {
@@ -689,17 +749,20 @@ function drawDetails(): void {
   const from = edges.filter((e) => e.from === n.id);
   const to = edges.filter((e) => e.to === n.id);
   const none = from.length + to.length === 0;
-  fill(details,
+  fillDetails(
     h('div', { class: 'top' }, h('span', { class: `tag ${n.lane}` }, { table: 'Table', endpoint: 'Route', job: 'Background job', missing: 'No backend found', external: 'External API', api: 'API', screen: 'Screen', file: 'File' }[n.kind]),
       h('button', { class: 'close', 'aria-label': 'Close details', onclick: () => select(null) }, '×')),
     h('h3', {}, n.method ? h('em', { class: `m ${n.method}` }, n.method) : null, n.label),
     n.file ? h('button', { class: 'src', onclick: () => vscode.postMessage({ type: 'open', file: n.file, line: n.line }) }, `${n.file}:${n.line}`) : null,
     n.kind === 'api' && h('p', {}, `Runs ${n.sub.includes('.') ? `on ${n.sub}, ` : ''}outside of this project. Is its code in another folder? Add it to see its routes and tables.`),
     n.kind === 'api' && h('button', { class: 'wide', onclick: () => vscode.postMessage({ type: 'linkFolder' }) }, 'Add backend folder'),
+    ...otherMethod(graph, n).slice(0, 3).map((r) => h('p', {}, `A route with this path exists, but for ${r.method}: `, h('button', { class: 'text', onclick: () => select(r.id) }, `${r.method} ${r.label}`))),
     n.kind === 'missing' && h('p', {}, 'The frontend calls this, but no route for it was found. Add the backend folder, or let your AI find it.'),
     ...changesOf(n).map((f) => h('button', { class: 'wide', title: f.name, onclick: () => review.open(f.id) }, `Show the change in ${fileName(f.name)}`)),
+    ...uncommittedOf(n).map((f) => h('button', { class: 'wide', title: f, onclick: () => compareWith(f) }, `Compare ${fileName(f)} with the last commit`)),
+    h('button', { class: 'wide', title: 'Puts it into the text box of the chat. Nothing is sent', onclick: () => askClaude(n) }, 'Ask Claude about this'),
     n.kind !== 'file' && h('button', { class: 'wide', onclick: () => setFocus({ seeds: [n.id], title: n.label }) }, 'Show only this flow'),
-    n.kind !== 'external' && n.kind !== 'file' && n.lane !== 'fe' && h('button', { class: 'wide', onclick: () => showImpact({ kind: 'node', id: n.id }) }, 'What breaks if I change this?'),
+    n.kind !== 'external' && n.kind !== 'file' && n.lane !== 'fe' && h('button', { class: 'wide', onclick: () => showImpact({ kind: 'node', id: n.id }) }, n.kind === 'missing' ? 'Who calls this?' : 'What breaks if I change this?'),
     (n.lane === 'fe' || n.kind === 'file') && h('button', { class: 'wide', onclick: () => showImpact({ kind: 'file', file: n.file }) }, 'What breaks if I change this?'),
     part(n.lane === 'fe' ? 'Gets and sends data' : 'Tables', from.filter((e) => e.kind !== 'nav'), (e) => e.to),
     part('Used by', to.filter((e) => e.kind !== 'nav'), (e) => e.from),
@@ -708,6 +771,19 @@ function drawDetails(): void {
     none && h('p', {}, 'No links found in the code.'),
     !!n.columns?.length && h('div', {}, h('h4', {}, `Columns (${n.columns.length})`), h('ul', { class: 'cols' }, ...n.columns.map((c) => h('li', {}, h('span', {}, c.name), c.type && h('small', {}, c.type))))),
   );
+}
+
+/** A table's file may only be the first code that uses it, and a call without a route has none: then the name has to do. */
+function askClaude(n: FlowNode): void {
+  const own = n.kind === 'screen' || n.kind === 'endpoint' || n.kind === 'job' || n.kind === 'file';
+  const name = { table: `the table ${n.label}`, screen: `the screen "${n.label}"`, missing: `the call ${nameOf(n)}`, api: `the call ${nameOf(n)}`, external: n.label, endpoint: nameOf(n), job: `the job ${n.label}`, file: n.label }[n.kind];
+  vscode.postMessage({ type: 'askClaude', name, file: own && n.file ? n.file : undefined });
+}
+
+function fillDetails(...children: Child[]): void {
+  const keys = !!details.querySelector(':focus-visible');
+  // The button led to another card: its own is gone, but the keyboard stays in the panel.
+  if (!refill(details, ...children) && keys) details.querySelector<HTMLElement>('.close')?.focus();
 }
 
 /** What the agent touched so far (or up to the replayed step), and the impact, on the cards. */
@@ -741,7 +817,7 @@ function drawActivity(): void {
   const old = marks;
   marks = new Map();
   // For a file, the nodes running its code are affected; only a clicked node is itself the thing to change.
-  const byNode = impactFor?.kind === 'node';
+  const byNode = impactFor?.kind === 'node' || impactFor?.kind === 'lost';
   for (const c of scene?.cards ?? []) {
     const ids = c.members ? c.members.map((n) => n.id) : [c.id];
     let top: FileState | undefined;
@@ -751,11 +827,13 @@ function drawActivity(): void {
     }
     const hit = impact ? ids.filter((id) => impact!.via.has(id) || (!byNode && impact!.source.has(id))).length : 0;
     const source = !!impact && byNode && ids.some((id) => impact!.source.has(id));
+    const commit = impactFor?.kind === 'commit' ? impactFor.commit : undefined;
+    const touched = commit && ids.some((id) => impact!.source.has(id));
     const isNow = ids.some((id) => now.has(id));
     if (!top && !hit && !source && !isNow) continue;
     marks.set(c.id, {
       state: top, now: isNow, impact: source ? 'source' : hit ? 'hit' : undefined,
-      badge: source ? 'change here' : hit ? (c.members ? `${hit} of ${ids.length} may be affected` : 'may be affected') : top,
+      badge: source ? (impactFor?.kind === 'lost' ? 'no route found' : 'change here') : hit && !c.members && tested.has(c.id) ? 'tested by you' : touched && !c.members ? (commit.hash ? 'runs code of this commit' : 'runs changed code') : hit ? (c.members ? `${hit} of ${ids.length} may be affected` : 'may be affected') : top,
     });
   }
   for (const [id, el] of cardEls) if (marks.has(id) || old.has(id)) dress(el, id);
@@ -777,8 +855,11 @@ const VERB = { read: 'Read', edit: 'Edited', create: 'Created', delete: 'Deleted
 
 function drawPlayer(): void {
   const steps = activity.trail;
+  prompts.update(activity.prompt);
   player.hidden = !steps.length && activity.recording === undefined;
   if (!steps.length) {
+    // A prompt that has just begun, among others that can be looked at.
+    if (activity.prompt) return void (player.contains(scrub) || !player.contains(prompts.el) ? refill(player, prompts.el) : undefined);
     if (activity.recording) return fill(player, h('span', {}, 'Recording is on: what Claude does in this folder shows up here.'));
     return fill(player, h('span', {}, "See Claude's work live on the map."),
       h('button', { class: 'text', onclick: () => vscode.postMessage({ type: 'recordingSetting' }) }, 'Turn on recording'));
@@ -788,25 +869,44 @@ function drawPlayer(): void {
   const names = step ? [...new Set(nodesTouched(graph!, step.path).map((id) => nodeOf(id)!.label))] : [];
   const shared = step ? sharedBy(graph!, step.path) : 0;
   // Keep the slider itself: replacing it would end a drag.
-  if (!player.contains(scrub)) fill(player, playBtn, scrub, caption);
+  if (!player.contains(scrub)) refill(player, playBtn, h('span', { class: 'track' }, scrub, ticks), prompts.el, caption);
+  drawTicks(steps);
   playBtn.textContent = playTimer === undefined ? '▶' : '❚❚';
   playBtn.setAttribute('aria-label', playTimer === undefined ? 'Replay what Claude did' : 'Pause');
   scrub.max = String(steps.length);
   scrub.value = String(at);
-  fill(caption,
+  refill(caption,
     h('b', {}, replayAt === null ? `${steps.length} ${steps.length === 1 ? 'step' : 'steps'}` : `${at} of ${steps.length}`),
     replayAt === null ? 'Replay what Claude did' : step ? h('button', { class: 'text', title: `Open ${step.path}`, onclick: () => vscode.postMessage({ type: 'open', file: step.path, line: 1 }) }, `${VERB[step.action]} ${fileName(step.path)}`) : 'Start',
+    replayAt !== null && step && step.action !== 'read' && uncommitted.has(step.path) && h('button', { class: 'text', title: 'Show this file next to how it was in the last commit', onclick: () => compareWith(step.path) }, 'Compare'),
     replayAt !== null && step && shared > 0 && h('button', { class: 'text', onclick: () => showImpact({ kind: 'file', file: step.path }) }, `Shared code, used by ${shared} on the map: show them`),
     replayAt !== null && step && !shared && h('small', {}, names.length ? names.slice(0, 3).join(', ') + (names.length > 3 ? ` +${names.length - 3}` : '') : 'not on the map'));
 }
 
 const playBtn = h('button', { class: 'play', title: 'Replay (Space)', onclick: () => play() });
+const prompts = createPromptSteps((go) => {
+  leaveCloseUp();
+  pause();
+  vscode.postMessage({ type: 'prompt', go });
+});
 const scrub = h('input', { type: 'range', min: 0, max: 0, 'aria-label': 'Step' });
 const caption = h('span', { class: 'caption' });
+/** Under the slider: where in the work the edits are. */
+const ticks = h('i', { class: 'ticks' });
+const TICK = { read: 'transparent', edit: 'var(--edited)', create: 'var(--created)', delete: 'var(--deleted)' };
+function drawTicks(steps: { action: keyof typeof TICK }[]): void {
+  const parts = strip(steps);
+  const at = (i: number) => `${((i / parts.length) * 100).toFixed(2)}%`;
+  const image = `linear-gradient(90deg, ${parts.map((a, i) => `${TICK[a]} ${at(i)} ${at(i + 1)}`).join(', ')})`;
+  if (ticks.dataset.image === image) return;
+  ticks.dataset.image = image;
+  ticks.style.backgroundImage = image;
+}
 scrub.addEventListener('input', () => {
   leaveCloseUp();
   pause();
   const v = Number(scrub.value);
+  if (impactFor) showImpact(null); // as in play(): its colors would cover those of the step
   replayAt = v >= activity.trail.length ? null : v;
   drawActivity();
 });
@@ -845,25 +945,34 @@ function play(): void {
 function computeImpact(): Impact | null {
   if (!graph || !impactFor) return null;
   if (impactFor.kind === 'node') return nodeOf(impactFor.id) ? impactOf(graph, [impactFor.id]) : null;
-  const files = impactFor.kind === 'file' ? [impactFor.file] : changedFiles();
+  if (impactFor.kind === 'lost') {
+    // Only the screens whose call matched before. Others may have called the same missing route all along.
+    const from = new Set(lost.map((c) => c.from));
+    const i = impactOf(graph, [...new Set(lost.map((c) => c.to))].filter((id) => nodeOf(id)));
+    return i.source.size ? { ...i, via: new Map([...i.via].filter(([id]) => from.has(id))), entry: new Set() } : null;
+  }
+  const files = impactFor.kind === 'file' ? [impactFor.file] : impactFor.kind === 'commit' ? impactFor.commit.files : changedFiles();
   return impactOf(graph, [...new Set(files.flatMap((f) => nodesOfFile(graph!, f)))]);
 }
 
 const changedFiles = () => Object.keys(activity.files).filter((f) => activity.files[f] !== 'read');
 
 function showImpact(next: ImpactOf | null): void {
+  // "Not committed yet" comes again with every file that changes: that must not throw the user out of a part of the map.
+  const again = next?.kind === 'commit' && impactFor?.kind === 'commit' && next.commit.repo === impactFor.commit.repo && next.commit.hash === impactFor.commit.hash;
   if (next) {
     leaveCloseUp();
     pause();
     replayAt = null;
   }
+  if (next?.kind !== 'commit') git.forget();
   impactFor = next;
   impact = computeImpact();
   if (!impact) impactFor = null;
   // The source must be visible: leave a view that does not contain it.
   const missing = impact && [...impact.source, ...impact.via.keys()].some((id) => !cardOf(id));
   selected = null;
-  if (missing && focus) {
+  if (missing && focus && !again) {
     setFocus(null);
   } else {
     drawActivity();
@@ -873,21 +982,38 @@ function showImpact(next: ImpactOf | null): void {
   }
 }
 
+function drawLost(): void {
+  fillDetails(
+    h('div', { class: 'top' }, h('span', { class: 'tag impact' }, 'After Claude’s work'), h('button', { class: 'close', 'aria-label': 'Close', onclick: () => showImpact(null) }, '×')),
+    h('h3', {}, `${lost.length} ${lost.length === 1 ? 'call no longer matches' : 'calls no longer match'} a route`),
+    h('p', { class: 'sum' }, 'They matched one before Claude began. The route or the call may have been renamed, or the map cannot read the new code.'),
+    h('ul', {}, ...lost.map((c) => h('li', {},
+      h('button', { class: 'item fe', onclick: () => showOnMap(c.from) }, nodeOf(c.from)?.label ?? c.from),
+      h('span', { class: 'how' }, `calls ${c.call}`),
+      h('span', { class: 'how' }, c.route === c.call ? 'that route is not found any more' : `matched ${c.route} before`),
+      h('button', { class: 'src', title: `Open ${c.file}:${c.line}`, onclick: () => vscode.postMessage({ type: 'open', file: c.file, line: c.line }) }, `${fileName(c.file)}:${c.line}`)))),
+    h('button', { class: 'wide', onclick: () => vscode.postMessage({ type: 'dismissLost' }) }, 'Dismiss'));
+}
+
 function drawImpact(i: Impact): void {
+  if (impactFor!.kind === 'lost') return drawLost();
   const g = graph!;
   const of = impactFor!;
   const list = affected(g, i);
   const node = of.kind === 'node' ? nodeOf(of.id) : undefined;
-  const title = node ? node.label : of.kind === 'file' ? fileName(of.file) : "Claude's changes";
+  const title = node ? node.label : of.kind === 'file' ? fileName(of.file) : of.kind === 'commit' ? of.commit.title : 'Changes of this prompt';
   // For a file, the nodes running its code are the first to be affected.
   const own = of.kind === 'node' ? [] : g.nodes.filter((n) => i.source.has(n.id));
   const lane = (l: Lane) => [...own, ...list].filter((n) => n.lane === l);
   const screens = lane('fe');
   const total = screens.length;
+  const done = screens.filter((n) => tested.has(n.id)).length;
   const row = (n: FlowNode) => {
     const via = i.via.get(n.id);
     const edge = via && g.edges.find((e) => e.from === n.id && e.to === via);
-    return h('li', {},
+    return h('li', { class: n.lane === 'fe' && tested.has(n.id) ? 'tested' : undefined },
+      n.lane === 'fe' && h('input', { type: 'checkbox', 'data-screen': n.id, checked: tested.has(n.id), title: 'Tested. The tick goes away when code of this screen changes', 'aria-label': `${n.label} tested`,
+        onchange: (e: Event) => vscode.postMessage({ type: 'test', screen: n.id, done: (e.target as HTMLInputElement).checked }) }),
       h('button', { class: `item ${n.lane}`, onclick: () => showOnMap(n.id) }, n.method ? h('em', { class: `m ${n.method}` }, n.method) : null, n.label),
       // Two screens may share a title; the route tells them apart.
       n.lane === 'fe' && n.sub && h('span', { class: 'how' }, n.sub),
@@ -896,23 +1022,46 @@ function drawImpact(i: Impact): void {
   };
   const part = (name: string, nodes: FlowNode[]) => nodes.length > 0 && h('div', {}, h('h4', {}, `${name} (${nodes.length})`), h('ul', {}, ...nodes.map(row)));
   const all = [...i.source, ...i.via.keys()];
-  fill(details,
-    h('div', { class: 'top' }, h('span', { class: 'tag impact' }, 'What may break'), h('button', { class: 'close', 'aria-label': 'Close impact', onclick: () => showImpact(null) }, '×')),
+  fillDetails(
+    h('div', { class: 'top' }, h('span', { class: 'tag impact' }, of.kind !== 'commit' ? 'What may break' : of.commit.hash ? `Commit ${of.commit.hash.slice(0, 7)}` : 'Git'), h('button', { class: 'close', 'aria-label': 'Close impact', onclick: () => showImpact(null) }, '×')),
     h('h3', {}, title),
-    of.kind === 'changes' && h('p', {}, `${changedFiles().length} changed files`),
+    of.kind === 'changes' && !!activity.label && h('p', {}, h('b', {}, activity.label)),
+    of.kind === 'changes' && h('p', {}, `${changedFiles().length} changed ${changedFiles().length === 1 ? 'file' : 'files'}`),
+    of.kind === 'commit' && h('p', {}, `${of.commit.files.filter((f) => nodesOfFile(g, f).length).length} of ${of.commit.fileCount} changed ${of.commit.fileCount === 1 ? 'file' : 'files'} found on the map.${g.limit ? '' : ' The others are in no screen, route or table it knows.'}`),
     h('p', { class: 'sum' }, list.length + own.length === 0
       ? `${of.kind === 'node' ? 'Nothing on the map uses this.' : 'No screen or route on the map runs this code.'} That does not mean it is safe to change: the map can miss links${g.limit ? ', and this project has more files than were read' : ''}.`
-      : `${total} ${total === 1 ? 'screen' : 'screens'} may be affected. Test ${total === 1 ? 'it' : 'these'} after a change.`),
+      : `${total} ${total === 1 ? 'screen' : 'screens'} may be affected. Test ${total === 1 ? 'it' : 'these'} after a change.${done ? ` ${done} of ${total} tested by you.` : ''}`),
     all.length > 1 && h('button', { class: 'wide', onclick: () => { focus = { seeds: all, title: `Impact of ${title}`, only: true }; save(); render(true); } }, 'Show only what is affected'),
     part('Screens', screens),
     part('Routes and jobs', lane('be')),
     of.kind !== 'node' && part('Tables declared here', lane('db')),
     part('Also worth a look: opens an affected screen', g.nodes.filter((n) => i.entry.has(n.id)).slice(0, 12)),
+    of.kind === 'changes' ? offMap(changedFiles(), 0) : of.kind === 'commit' && offMap(of.commit.files, of.commit.fileCount - of.commit.files.length),
   );
+}
+
+const OFF_MAP = 12;
+/** Changed files without a card: settings, tests, migrations. Easily forgotten, just because the map is silent about them. */
+function offMap(files: string[], unlisted: number): HTMLElement | false {
+  const off = files.filter((f) => !nodesOfFile(graph!, f).length);
+  const more = off.length - OFF_MAP;
+  return off.length > 0 && h('div', {}, h('h4', {}, `Not on the map (${off.length})`), h('ul', {},
+    ...off.slice(0, OFF_MAP).map((f) => {
+      const differs = uncommitted.has(f);
+      return h('li', {}, h('button', { class: 'src', title: differs ? `Compare ${f} with the last commit` : `Open ${f}`, onclick: () => (differs ? compareWith(f) : vscode.postMessage({ type: 'open', file: f, line: 1 })) }, f.slice(f.indexOf('/') + 1)));
+    }),
+    more > 0 && h('li', {}, `${more} more`),
+    unlisted > 0 && h('li', {}, `${unlisted} other changed ${unlisted === 1 ? 'file was' : 'files were'} not looked at`)));
 }
 
 /** Point at a node without leaving the impact view. */
 function showOnMap(id: string): void {
+  if (!cardOf(id) && focus && nodeOf(id)) {
+    // Not in the part being looked at: a screen that opens an affected one, for example.
+    focus = null;
+    save();
+    render(true);
+  }
   const card = cardOf(id);
   if (!card) return;
   reveal(card.id);
@@ -981,7 +1130,7 @@ function select(id: string | null): void {
   selected = id;
   if (id) agent.hold(); // the user is looking at something
   if (id && impactFor) {
-    impactFor = impact = null;
+    endImpact();
     drawActivity();
   }
   if (id && !cardsById.has(id)) {
@@ -991,6 +1140,12 @@ function select(id: string | null): void {
   highlight(id);
   drawDetails();
   if (id) reveal(id);
+}
+
+/** The Git corner too: what it believes to be on the map, it shows again when those files change. */
+function endImpact(): void {
+  impactFor = impact = null;
+  git.forget();
 }
 
 /** The details panel takes room on the right: move the map if it now covers the card. */
@@ -1009,6 +1164,7 @@ function setFocus(next: Focus | null): void {
   dropCloseUp();
   focus = next;
   selected = next?.seeds.length === 1 ? next.seeds[0] : null;
+  if (selected) endImpact(); // as in select(): the panel is about the card now
   save();
   renderSoon();
 }
@@ -1019,7 +1175,7 @@ function reset(): void {
   dropCloseUp();
   pause();
   replayAt = null;
-  impactFor = impact = null;
+  endImpact();
   focus = null;
   selected = null;
   showAll = false;
@@ -1097,11 +1253,12 @@ function fit(at?: typeof camera | null): void {
   const hgt = view.clientHeight;
   // Never so small that nothing can be read: rather start at the top and let the user scroll.
   if (closeup) return fitCloseUp(scene, w, hgt);
-  const [least, most, edge] = [0.3, 1.15, 56];
+  const top = git.el.hidden ? 30 : 54;
+  const [least, most, edge] = [0.3, 1.15, 26 + top];
   const z = Math.max(least, Math.min(most, (w - 48) / scene.w, (hgt - edge) / scene.h));
   fitZoom = z;
   // Rows are centered, so on a map wider than the view the middle has cards and the left corner may not.
-  camera = { z, x: (w - scene.w * z) / 2, y: Math.max(30, (hgt - scene.h * z) / 2) };
+  camera = { z, x: (w - scene.w * z) / 2, y: Math.max(top, (hgt - scene.h * z) / 2) };
   fitted = { ...camera };
   byUser = at ?? null;
   if (at) camera = { ...at };
@@ -1134,6 +1291,9 @@ function zoomBy(factor: number, px = view.clientWidth / 2, py = view.clientHeigh
 }
 
 view.addEventListener('wheel', (e) => {
+  // In a low window these have more than fits, and scroll themselves.
+  const box = (e.target as Element).closest('#help, #git');
+  if (box && box.scrollHeight > box.clientHeight && !e.ctrlKey && !e.metaKey) return;
   e.preventDefault();
   if (e.ctrlKey || e.metaKey) {
     // Pinch on a trackpad arrives as ctrl+wheel.
@@ -1155,7 +1315,7 @@ function pointAt(e: PointerEvent): HTMLElement | undefined {
   return big.point(e.clientX - r.left, e.clientY - r.top);
 }
 view.addEventListener('pointermove', (e) => {
-  if (!drag && !(e.target as Element).closest('.card, button, #player, #help')) pointAt(e);
+  if (!drag && !(e.target as Element).closest('.card, button, #player, #help, #git')) pointAt(e);
 });
 // The Tab key reached a card outside the window, and the browser scrolled to it. Move the map instead.
 view.addEventListener('scroll', () => {
@@ -1168,7 +1328,7 @@ view.addEventListener('scroll', () => {
 
 let drag: { x: number; y: number; moved: boolean } | null = null;
 view.addEventListener('pointerdown', (e) => {
-  if (e.button === 0 && !(e.target as Element).closest('.card, button, #player')) drag = { x: e.clientX, y: e.clientY, moved: false };
+  if (e.button === 0 && !(e.target as Element).closest('.card, button, #player, #help, #git')) drag = { x: e.clientX, y: e.clientY, moved: false };
 });
 window.addEventListener('pointermove', (e) => {
   if (!drag) return;
@@ -1204,7 +1364,7 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     play();
   } else if (e.key === 'Escape' && closeup && !selected) leaveCloseUp();
-  else if (e.key === 'Escape') impactFor && !focus?.only ? showImpact(null) : selected && !(focus?.seeds.length === 1) ? select(null) : focus && setFocus(null);
+  else if (e.key === 'Escape') impactFor && !focus?.only ? showImpact(null) : selected && !(focus?.seeds.length === 1 && focus.seeds[0] === selected) ? select(null) : focus && setFocus(null);
   else if (e.key === 'f' && !e.metaKey && !e.ctrlKey) {
     agent.hold();
     fit();
@@ -1220,16 +1380,7 @@ window.addEventListener('keydown', (e) => {
 
 // ---------- search ----------
 
-function find(): FlowNode[] {
-  const q = search.value.trim().toLowerCase();
-  if (!q || !graph) return [];
-  return graph.nodes
-    .map((n) => ({ n, at: `${n.label} ${n.sub} ${n.group}`.toLowerCase().indexOf(q) }))
-    .filter((r) => r.at >= 0)
-    .sort((a, b) => a.at - b.at || a.n.label.length - b.n.label.length)
-    .slice(0, 12)
-    .map((r) => r.n);
-}
+const find = () => (graph ? searchCards(graph.nodes, search.value) : []);
 function pick(n: FlowNode): void {
   search.value = '';
   results.hidden = true;
@@ -1240,14 +1391,14 @@ search.addEventListener('input', () => {
   results.hidden = !search.value.trim();
   results.replaceChildren(
     ...(found.length
-      ? found.map((n) => h('button', { onmousedown: (e: Event) => e.preventDefault(), onclick: () => pick(n) }, h('i', { class: `dot ${n.lane}` }), `${n.method ? n.method + ' ' : ''}${n.label}`, h('small', {}, n.group)))
+      ? found.map(({ node: n, by }) => h('button', { onmousedown: (e: Event) => e.preventDefault(), onclick: () => pick(n) }, h('i', { class: `dot ${n.lane}` }), nameOf(n), h('small', {}, by ?? n.group)))
       : [h('p', {}, 'Nothing found')]),
   );
 });
 search.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     const [first] = find();
-    if (first) pick(first);
+    if (first) pick(first.node);
   } else if (e.key === 'Escape') {
     search.value = '';
     results.hidden = true;
@@ -1266,6 +1417,7 @@ window.addEventListener('message', (event: MessageEvent<FlowToWebview>) => {
       if (first && saved.nav === undefined) showNav = !msg.graph.api;
       const old = graph;
       graph = msg.graph;
+      chat.newGraph();
       failed = false;
       aiLinks = msg.aiLinks;
       // Most edits change nothing that is drawn: then keep the drawing (and the user's hover) as it is.
@@ -1279,17 +1431,21 @@ window.addEventListener('message', (event: MessageEvent<FlowToWebview>) => {
         nodesById = nodesNow();
         drawNothing(); // its text also counts files
         drawStatus();
-        if (moved) {
-          drawDetails();
-          agent.rendered();
+        if (impactFor) {
+          // Which code a card runs can change without anything to see on it.
+          impact = computeImpact();
+          highlight(selected);
+          drawActivity();
         }
+        if (moved || impactFor) drawDetails();
+        if (moved) agent.rendered();
       } else render(first || (!!closeup && !agent.held()));
       break;
     }
     case 'activity': {
       // Another prompt was picked, or a new one began: the old replay position means nothing there.
-      if (msg.label !== activity.label || msg.trail[0]?.path !== activity.trail[0]?.path) {
-        if (msg.label !== activity.label) tableStates = new Map();
+      if (msg.prompt?.at !== activity.prompt?.at || msg.label !== activity.label || msg.trail[0]?.path !== activity.trail[0]?.path) {
+        if (msg.prompt?.at !== activity.prompt?.at || msg.label !== activity.label) tableStates = new Map();
         pause();
         replayAt = null;
       }
@@ -1307,10 +1463,32 @@ window.addEventListener('message', (event: MessageEvent<FlowToWebview>) => {
     case 'impactFile':
       showImpact({ kind: 'file', file: msg.file });
       break;
+    case 'lostCalls':
+      lost = msg.calls;
+      if (impactFor?.kind === 'lost') showImpact(lost.length ? impactFor : null);
+      else drawStatus();
+      break;
+    case 'tested':
+      tested = new Set(msg.screens);
+      drawStatus();
+      if (!impactFor) break;
+      drawActivity(); // the words on the cards
+      drawDetails();
+      break;
     case 'failed':
       failed = true;
       drawStatus();
       break;
+    case 'git': {
+      const had = !git.el.hidden;
+      git.update(msg.repos);
+      uncommitted = new Set(msg.repos.flatMap((r) => r.uncommitted));
+      if (selected) drawDetails();
+      if (graph && replayAt !== null) drawPlayer();
+      // The first view leaves room for it.
+      if (had === git.el.hidden && untouched() && !closeup) fit();
+      break;
+    }
     case 'busy':
       busy = msg.text;
       aiBtn.disabled = !!busy;

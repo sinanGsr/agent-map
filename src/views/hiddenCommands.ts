@@ -8,13 +8,32 @@ import { addHidden } from '../model/hidden';
 interface MapContext {
   agentMapPath?: string;
   agentMapFolder?: string;
+  /** The flow map knows file keys, not paths (webview/flow/cardMenu.ts). */
+  agentMapKey?: string;
+  agentMapFolderKey?: string;
 }
 
-export function registerHiddenCommands(service: AgentService): vscode.Disposable {
+export function registerHiddenCommands(service: AgentService, pathOf: (key: string) => string | undefined): vscode.Disposable {
+  const elsewhere = () => void vscode.window.showInformationMessage('Agent Map can only hide files of the first workspace folder.');
   const hide = async (paths: (string | undefined)[]) => {
-    let next = service.hidden();
+    const before = service.hidden();
+    let next = before;
     for (const p of paths) if (p) next = addHidden(next, p);
+    if (paths.every((p) => !p)) return elsewhere();
+    const added = next.filter((h) => !before.includes(h));
+    if (!added.length) return;
     await service.setHidden(next);
+    const names = added.length > 3 ? `${added.slice(0, 3).join(', ')} and ${added.length - 3} more` : added.join(', ');
+    if ((await vscode.window.showInformationMessage(`Hidden from the map: ${names}`, 'Undo')) !== 'Undo') return;
+    // Only this step: more may have been hidden since. A hidden folder took the place of what was hidden inside it.
+    const now = service.hidden();
+    if (!added.some((h) => now.includes(h))) return; // shown again by other means: nothing is left to undo
+    const kept = now.filter((h) => !added.includes(h));
+    await service.setHidden([...new Set([...kept, ...before.filter((h) => !next.includes(h))])].sort());
+  };
+  const hideKey = (key: string) => {
+    const p = pathOf(key);
+    return p ? hide([p]) : elsewhere();
   };
 
   return vscode.Disposable.from(
@@ -23,16 +42,16 @@ export function registerHiddenCommands(service: AgentService): vscode.Disposable
         // Explorer: may be a multi-selection.
         return hide((all?.length ? all : [arg]).map((u) => service.rel(u)));
       }
-      return hide([arg?.agentMapPath]);
+      return arg?.agentMapKey ? hideKey(arg.agentMapKey) : hide([arg?.agentMapPath]);
     }),
     vscode.commands.registerCommand('agentMap.hideFolderFromMap', (arg?: MapContext) =>
-      hide([arg?.agentMapFolder]),
+      arg?.agentMapFolderKey ? hideKey(arg.agentMapFolderKey) : hide([arg?.agentMapFolder]),
     ),
     vscode.commands.registerCommand('agentMap.manageHidden', async () => {
       const hidden = service.hidden();
       if (hidden.length === 0) {
         return void vscode.window.showInformationMessage(
-          'Agent Map: nothing is hidden. Right-click a folder in the Explorer and choose "Hide from Map".',
+          'Agent Map: nothing is hidden. Right-click a card on the map, or a folder in the Explorer, to hide it.',
         );
       }
       const picked = await vscode.window.showQuickPick(

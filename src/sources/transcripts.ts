@@ -22,6 +22,8 @@ interface Tail {
   rest: string;
   decoder: StringDecoder;
   reader: TranscriptReader;
+  /** Time of the newest event reported, or passed over at the start. */
+  seen: number;
 }
 
 export class TranscriptFollower implements vscode.Disposable {
@@ -54,7 +56,7 @@ export class TranscriptFollower implements vscode.Disposable {
         const names = [...this.changed];
         this.changed.clear();
         this.queue(async () => {
-          for (const n of names) this.report(await this.read(n));
+          for (const n of names) this.report(await this.read(n).catch(() => [])); // one bad file must not cost the others
         });
       }, SETTLE_MS);
     };
@@ -81,16 +83,16 @@ export class TranscriptFollower implements vscode.Disposable {
     for (const [i, f] of files.entries()) {
       const wanted = history && i < FIRST_SESSIONS;
       // Also for the others: when one is continued, only its new part counts.
-      this.tails.set(f.name, this.tail(f.name, wanted ? Math.max(0, f.size - FIRST_BYTES) : f.size));
-      if (wanted) events.push(...(await this.read(f.name)));
+      this.tails.set(f.name, this.tail(f.name, wanted ? Math.max(0, f.size - FIRST_BYTES) : f.size, wanted ? 0 : f.at));
+      if (wanted) events.push(...(await this.read(f.name).catch(() => [])));
     }
     // The newest prompt is the one shown, whichever session it was in.
     this.report(events.sort((a, b) => a.ts - b.ts));
   }
 
   /** Starting inside a file means starting inside a line. That piece does not parse, so it is skipped by itself. */
-  private tail(name: string, offset: number): Tail {
-    return { offset, rest: '', decoder: new StringDecoder('utf8'), reader: new TranscriptReader(name.slice(0, -'.jsonl'.length), this.env) };
+  private tail(name: string, offset: number, seen = 0): Tail {
+    return { offset, seen, rest: '', decoder: new StringDecoder('utf8'), reader: new TranscriptReader(name.slice(0, -'.jsonl'.length), this.env) };
   }
 
   private async read(name: string): Promise<AgentEvent[]> {
@@ -99,20 +101,23 @@ export class TranscriptFollower implements vscode.Disposable {
     const file = await open(path.join(this.dir, name), 'r');
     try {
       const { size } = await file.stat();
-      if (size < t.offset) this.tails.set(name, (t = this.tail(name, 0))); // written anew
-      if (size - t.offset > 2 * FIRST_BYTES) this.tails.set(name, (t = this.tail(name, size - FIRST_BYTES)));
+      // Shorter: the end was taken back, or the file was written anew. Most of it is known, so only what is newer counts.
+      const again = size < t.offset;
+      if (again) this.tails.set(name, (t = this.tail(name, 0, t.seen)));
+      if (size - t.offset > 2 * FIRST_BYTES) this.tails.set(name, (t = this.tail(name, size - FIRST_BYTES, t.seen)));
       if (size === t.offset) return [];
       const buf = Buffer.alloc(size - t.offset);
       const { bytesRead } = await file.read(buf, 0, buf.length, t.offset);
       t.offset += bytesRead;
       const { lines, rest } = splitLines(t.rest, t.decoder.write(buf.subarray(0, bytesRead)));
       t.rest = rest;
-      const { reader } = t;
+      const { reader, seen } = t;
       const events: AgentEvent[] = [];
       if (this.skip(name.slice(0, -'.jsonl'.length))) return events;
       // Whole files and screenshots are in these lines: megabytes to parse at the start.
       await inSlices(lines, (l) => events.push(...reader.line(l)), () => this.disposed);
-      return events;
+      for (const e of events) t.seen = Math.max(t.seen, e.ts);
+      return again ? events.filter((e) => e.ts > seen) : events;
     } finally {
       await file.close();
     }

@@ -97,14 +97,17 @@ export async function installHooks(context: vscode.ExtensionContext): Promise<vo
 
 export async function removeHooks(context: vscode.ExtensionContext): Promise<void> {
   const folder = vscode.workspace.workspaceFolders?.[0];
-  if (!folder) return;
+  if (!folder) return void vscode.window.showWarningMessage('Agent Map: open a folder first.');
 
+  let found = false;
   for (const target of TARGETS) {
     const uri = vscode.Uri.joinPath(folder.uri, target.file);
     const current = await readSettings(uri, true);
+    if (!current) found = true; // not readable, so nobody can say that there are none
     if (!current || current.text === '') continue;
     const proposed = stringify(withoutHooks(current.json), detectIndent(current.text));
     if (proposed === stringify(current.json, detectIndent(current.text))) continue;
+    found = true;
 
     const ok = await confirmDiff(
       context,
@@ -120,6 +123,7 @@ export async function removeHooks(context: vscode.ExtensionContext): Promise<voi
       void vscode.window.showInformationMessage(`Agent Map: its hooks were removed from ${target.file}. Claude's work still shows on the map, unless you uncheck "Agent Map: Record Claude" in the settings.`);
     }
   }
+  if (!found) void vscode.window.showInformationMessage(`Agent Map: no recording hooks are installed in ${folder.name}.`);
 }
 
 /** Read and parse a settings file. A missing file is `{}`; a broken one is an error, never overwritten. */

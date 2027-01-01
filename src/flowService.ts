@@ -8,6 +8,7 @@ import { ChangeLog, Pace } from './flow/changes';
 import { applyAiLinks } from './flow/link';
 import { graphKey, loadSaved } from './flow/graphCache';
 import type { ScanReply, ScanRequest } from './flow/jobs';
+import { hiddenKeys, pathOfKey } from './flow/hiding';
 import { keyOfPath, relIn, rootsOf } from './flow/roots';
 import type { ScanRoot } from './flow/scan';
 import { mayMatter } from './flow/walk';
@@ -104,9 +105,7 @@ export class FlowService implements vscode.Disposable {
 
   private input(): { roots: ScanRoot[]; hidden: string[]; key: string } {
     const roots = this.roots();
-    const main = roots.find((r) => r.dir === this.agent.folder.uri.fsPath);
-    // Hidden paths are relative to the first workspace folder; file keys start with the folder's name.
-    const hidden = main ? this.agent.hidden().map((h) => `${main.key}/${h}`) : [];
+    const hidden = hiddenKeys(roots, this.agent.folder.uri.fsPath, this.agent.hidden());
     return { roots, hidden, key: graphKey(roots, hidden) };
   }
 
@@ -181,6 +180,11 @@ export class FlowService implements vscode.Disposable {
       this.keys.set(rel, keyOfPath(this.roots(), path.join(this.agent.folder.uri.fsPath, rel)));
     }
     return this.keys.get(rel);
+  }
+
+  /** File key -> the path by which it can be hidden; only for what is in the first workspace folder. */
+  pathOf(key: string): string | undefined {
+    return pathOfKey(this.roots(), this.agent.folder.uri.fsPath, key);
   }
 
   keyFor(uri: vscode.Uri): string | undefined {

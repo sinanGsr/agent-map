@@ -2,6 +2,7 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { AgentService } from '../agentService';
+import { compareWithLastCommit } from './compare';
 import { FS_TOOL, summarize, type Action, type ChangeSet, type Step } from '../model/changeSets';
 
 type Node = { kind: 'set'; set: ChangeSet } | { kind: 'step'; set: ChangeSet; step: Step };
@@ -82,6 +83,8 @@ class ChangeSetsProvider implements vscode.TreeDataProvider<Node> {
     item.tooltip =
       `${a.verb} ${step.path}\n${new Date(step.ts).toLocaleTimeString()}` +
       (step.tool === FS_TOOL ? ' · seen by the file watcher (Bash, a generator or a formatter)' : ` · ${step.tool}`);
+    // Shows the "Compare with Last Commit" button. A click still opens the file itself.
+    if (step.action !== 'read') item.contextValue = 'changedStep';
     if (step.action !== 'delete') {
       const uri = vscode.Uri.joinPath(this.service.folder.uri, step.path);
       item.command = { command: 'vscode.open', title: 'Open', arguments: [uri, { preview: true }] };
@@ -101,6 +104,9 @@ export function registerChangeSetsView(service: AgentService): vscode.Disposable
   return vscode.Disposable.from(
     provider,
     view,
+    vscode.commands.registerCommand('agentMap.compareStep', (node?: Node) => {
+      if (node?.kind === 'step') return compareWithLastCommit(vscode.Uri.joinPath(service.folder.uri, node.step.path));
+    }),
     service.onDidChangeSets(() => provider.refreshSoon()),
   );
 }

@@ -23,7 +23,7 @@ export function parseUrl(raw: string): UrlPath {
     if (!/^(localhost|127\.|10\.|192\.168\.|0\.0\.0\.0|\$)/.test(abs[1])) host = abs[1].replace(/\$\{?\w*\}?/g, '*');
   }
   // Interpolations: ${...} (JS, Dart, Kotlin), $name (Dart, Kotlin), \(...) (Swift), %s / %d (Go).
-  s = s.replace(/\$\{[^}]*\}|\$\w+|\\\([^)]*\)|%[sdv]/g, '\u0001');
+  s = s.replace(/\$\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}|\$\w+|\\\([^)]*\)|%[sdv]/g, '\u0001');
   if (s.startsWith('\u0001') && !abs) s = s.slice(1);
   // `/boats${query}`: an interpolation glued to a segment is a query string, not a parameter.
   s = s.replace(/([\w-])\u0001$/, '$1').replace(/[?#].*$/, '');

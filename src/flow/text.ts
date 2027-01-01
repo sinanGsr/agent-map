@@ -171,6 +171,43 @@ export function callArgs(mask: string, open: number): { start: number; end: numb
   return out;
 }
 
+/** What is glued to the string that ends just before `at`: ` + id + '/photos'` -> "${x}/photos". */
+function glued(code: string, mask: string, at: number): string {
+  let out = '';
+  for (let n = 0; n < 12; n++) {
+    const plus = /^\s*\+(?![+=])\s*/.exec(mask.slice(at, at + 200));
+    if (!plus) break;
+    at += plus[0].length;
+    const quote = mask[at];
+    if (quote === "'" || quote === '"' || quote === '`') {
+      const end = mask.indexOf(quote, at + 1); // what is between the quotes is blank
+      if (end < 0) break;
+      out += code.slice(at + 1, end);
+      at = end + 1;
+      continue;
+    }
+    const start = at;
+    while (at < mask.length && at < start + 400 && !'+,;:?)]}\n'.includes(mask[at])) at = opens(mask.charCodeAt(at)) ? matchBracket(mask, at) : at + 1;
+    if (at === start) break;
+    out += '${x}';
+  }
+  return out;
+}
+
+/** The whole address of which a regex found `text`, with its closing quote just before `at`: templates in a template
+ *  cut that short, and `'/boats/' + id` goes on. */
+export function whole(code: string, mask: string, text: string, at: number): string {
+  if (code[at - 1] === '`') {
+    const start = at - 1 - text.length;
+    const end = mask.indexOf('`', start);
+    if (end >= at) {
+      text = code.slice(start, end);
+      at = end + 1;
+    }
+  }
+  return text + glued(code, mask, at);
+}
+
 /** Fast position -> 1-based line. */
 export function lineCounter(src: string): (pos: number) => number {
   const starts = [0];

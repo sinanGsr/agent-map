@@ -9,6 +9,8 @@ import { findClaude } from '../sources/claudeCli';
 /** After closing stdin the process should end by itself. */
 const END_GRACE_MS = 3000;
 const STDERR_KEEP = 2000;
+/** The last output arrives right after the process has ended. */
+const LAST_OUTPUT_MS = 1000;
 
 export interface SessionOptions {
   /** The first is the working directory, the others are added. */
@@ -68,6 +70,13 @@ export class ChatSession {
     this.child.stderr!.setEncoding('utf8').on('data', (d: string) => (this.stderr = (this.stderr + d).slice(-STDERR_KEEP)));
     this.child.stdin!.on('error', () => {}); // the process may already be gone; 'close' reports it
     this.child.on('error', (e: NodeJS.ErrnoException) => this.finish(e.message, e.code === 'ENOENT'));
+    // 'close' waits for the output to close, and a program Claude Code has started may hold that open for hours.
+    this.child.on('exit', () => {
+      this.timers.add(setTimeout(() => {
+        this.child.stdout!.destroy();
+        this.child.stderr!.destroy();
+      }, LAST_OUTPUT_MS));
+    });
     this.child.on('close', (code) => {
       this.timers.forEach(clearTimeout);
       this.timers.clear();

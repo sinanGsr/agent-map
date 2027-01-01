@@ -1,7 +1,7 @@
 // One file in, plain facts out: which functions it has, what it imports, which URLs it calls, which
 // routes it declares, which tables it touches, where it navigates. Nothing here looks at other files,
 // so the result can be cached per file. link.ts turns the facts of all files into the graph.
-import { anchored, callArgs, clean, identifiers, lineCounter, matchBracket, receiverStart, wordStart, type Cleaned, type Lang } from './text';
+import { anchored, callArgs, clean, identifiers, lineCounter, matchBracket, receiverStart, whole, wordStart, type Cleaned, type Lang } from './text';
 import type { FlowOp } from '../shared/flow';
 import { extractColumns, type ColumnFact } from './columns';
 import { rtkEndpoints, type RtkEndpoint } from './rtkQuery';
@@ -54,9 +54,18 @@ export interface FileFacts {
     kind: 'http' | 'callable' | 'job';
     /** Collection that triggers the job. */
     trigger?: string;
+    /** The router it is declared on. */
+    on?: string;
+    /** The part of `path` that the router itself adds. */
+    own?: string;
   }[];
-  mounts: { prefix: string; ids: string[] }[];
-  stores: { pos: number; line: number; name: Ref; op: FlowOp; engine: string; param?: { unit: string; index: number }; /** `name` is a Prisma model, whose table may be called something else. */ prisma?: boolean }[];
+  /** `on.use(prefix, router)`. `ids`: names in the last argument, or a path to a file. Python: the parts of `users.router`. */
+  mounts: { prefix: string; ids: string[]; on?: string; /** Flask: counts instead of the blueprint's own prefix. */ instead?: boolean }[];
+  /** Python: local name -> what it stands for, `app.api.router`. */
+  pyNames?: Record<string, string>;
+  /** `export { handler as GET }`: a route handler of Next.js under another name. */
+  verbs?: { method: string; name?: string }[];
+  stores: { pos: number; line: number; name: Ref; op: FlowOp; engine: string; param?: { unit: string; index: number }; /** `name` is a Prisma model, whose table may be called something else. */ prisma?: boolean; /** Only if there is such a Prisma model: `db.user` may be anything. */ maybe?: boolean }[];
   /** `User.create()`, `db.insert(users)`: what is done to something that may be an ORM model. link.ts knows the models. */
   modelOps: { pos: number; line: number; name: string; op: FlowOp }[];
   /** Calls with a plain name as argument, `usePaged("trips")`: matched with helpers whose `stores` have a `param`. */
@@ -116,7 +125,8 @@ export function extract(src: string, lang: Lang): FileFacts {
   const c = clean(src, lang);
   const line = lineCounter(src);
   const f: FileFacts = {
-    lang, ids: identifiers(c.mask), imports: [], bindings: {}, typeOnly: [], reexports: [], units: [], classes: [], supers: [], constants: {}, calls: [],
+    // No prototype: `bindings.toString` must be empty unless the code has such a name.
+    lang, ids: identifiers(c.mask), imports: [], bindings: Object.create(null), typeOnly: [], reexports: [], units: [], classes: [], supers: [], constants: Object.create(null), calls: [],
     routes: [], mounts: [], stores: [], modelOps: [], named: [], tables: [], navs: [], navDefs: [], hasDefault: false, screenClasses: [], wire: [], uses: [], columns: [],
   };
   f.columns = extractColumns(c, lang);
@@ -146,7 +156,7 @@ export function extract(src: string, lang: Lang): FileFacts {
     name: m[1], start: m.index, end: matchBracket(c.mask, m.index + m[0].length - 1),
   }));
   for (const m of matches(/\b([A-Za-z_]\w*)\s*(?::\s*(?:string|String)\s*)?[:=]\s*(?:'([^'\n]{1,160})'|"([^"\n]{1,160})")/g, c.code)) {
-    const value = m[2] ?? m[3];
+    const value = whole(c.code, c.mask, m[2] ?? m[3], m.index + m[0].length); // `url = '/boats/' + id` is not "/boats/"
     f.constants[m[1]] ??= value;
     const owner = owners.find((o) => o.start < m.index && m.index < o.end);
     if (owner) f.constants[`${owner.name}.${m[1]}`] ??= value;
@@ -157,6 +167,7 @@ export function extract(src: string, lang: Lang): FileFacts {
   calls(c, f, line, endpoints);
   stores(c, f, line);
   modelOps(c, f, line);
+  if (lang === 'js') repositories(c, f, line);
   tableParams(c, f, line);
   navigation(c, f, line);
   if (lang === 'js' || lang === 'dart' || lang === 'jvm' || lang === 'swift') {
@@ -176,7 +187,10 @@ function imports(c: Cleaned, f: FileFacts): void {
   if (f.lang === 'js') {
     for (const m of matches(/\b(import|export)\s+(?:type\s+)?([\w$*\s{},]*?)\s*from\s*['"]([^'"\n]+)['"]/g, c.code)) {
       add(m[3]);
-      if (m[1] === 'export') f.reexports.push(m[3]);
+      if (m[1] === 'export') {
+        f.reexports.push(m[3]);
+        for (const name of boundNames(m[2])) f.bindings[name] ??= m[3];
+      }
       else for (const name of boundNames(m[2])) f.bindings[name] = m[3];
       if (/^import\s+type\s/.test(m[0])) f.typeOnly.push(...boundNames(m[2]));
       else for (const t of m[2].matchAll(/\btype\s+\w+(?:\s+as\s+\w+)?/g)) f.typeOnly.push(...boundNames(t[0]));
@@ -185,6 +199,10 @@ function imports(c: Cleaned, f: FileFacts): void {
       add(m[2]);
       if (m[1]) for (const name of boundNames(m[1])) f.bindings[name] = m[2];
     }
+    const handlers = [...matches(/\bexport\s*\{([^}]*)\}(?!\s*from)/g, c.mask)].flatMap((m) => [...m[1].matchAll(/\b(\w+)\s+as\s+(GET|POST|PUT|PATCH|DELETE)\b/g)].map((x) => ({ method: x[2], name: x[1] })));
+    // export const { GET, POST } = handlers
+    const taken = [...matches(/\bexport\s+const\s*\{([^}]*)\}\s*=/g, c.mask)].flatMap((m) => boundNames(m[1])).filter((name) => /^(?:GET|POST|PUT|PATCH|DELETE)$/.test(name));
+    if (handlers.length + taken.length) f.verbs = [...handlers, ...taken.map((method) => ({ method }))];
     // const Home = lazy(() => import('./Home'))
     for (const m of matches(/\b(?:const|let)\s+(\w+)\s*=\s*(?:\w+\.)?(?:lazy|dynamic|loadable)\w*\(\s*\(\)\s*=>\s*import\(\s*['"]([^'"\n]+)['"]/g, c.code)) {
       f.bindings[m[1]] = m[2];
@@ -199,6 +217,8 @@ function imports(c: Cleaned, f: FileFacts): void {
   } else if (f.lang === 'py') {
     for (const m of matches(/^[^\S\n]*from\s+([\w.]+)\s+import\s+(\([^)]*\)|[^\n]+)/gm, c.code)) {
       add(m[1]);
+      f.pyNames ??= Object.create(null) as Record<string, string>;
+      for (const x of m[2].matchAll(/(\w+)(?:\s+as\s+(\w+))?/g)) f.pyNames[x[2] ?? x[1]] = m[1].endsWith('.') ? m[1] + x[1] : `${m[1]}.${x[1]}`;
       for (const name of m[2].match(/\w+/g) ?? []) add(m[1].endsWith('.') ? m[1] + name : `${m[1]}.${name}`);
     }
     for (const m of matches(/^[^\S\n]*import\s+([\w.]+)/gm, c.code)) add(m[1]);
@@ -264,6 +284,8 @@ function units(c: Cleaned, f: FileFacts): void {
       break;
     case 'py':
       byRegex(/^[ \t]*(?:async\s+)?def\s+(\w+)/gm);
+      // A class based view is one piece: the framework calls its methods, no code of the project does.
+      byRegex(/^class\s+(\w+)\([^)\n]*(?:View|[vV]iew[sS]et|Resource)\w*[^)\n]*\)/gm);
       break;
     case 'jvm':
       byRegex(/^[ \t]*(?:[\w@]+\s+)*fun\s+(?:<[^>]*>\s*)?(?:\w+\.)?(\w+)/gm);
@@ -342,7 +364,7 @@ function classes(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
       f.classes.push(m[1]);
     }
   }
-  for (const u of f.units) if (f.classes.includes(u.name)) u.auto = true; // constructors
+  if (f.lang !== 'py') for (const u of f.units) if (f.classes.includes(u.name)) u.auto = true; // constructors. Python: whole views
 }
 
 // ---------- backend routes ----------
@@ -357,6 +379,7 @@ function routes(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
   const { code, mask } = c;
   const add = (pos: number, end: number, method: string, path: string, handler: string[], kind: 'http' | 'callable' | 'job' = 'http', trigger?: string) =>
     f.routes.push({ pos, end, line: line(pos), method: method.toUpperCase(), path, handler, kind, trigger });
+  const on = (router: string, own = '') => Object.assign(f.routes[f.routes.length - 1], { on: router }, own ? { own } : {});
   /** Handler = the last argument. The ones before it are middleware, whose tables are not the route's. */
   const fromCall = (m: RegExpExecArray, method: string, path: string, kind: 'http' | 'callable' | 'job' = 'http', trigger?: string) => {
     const open = m.index + m[0].indexOf('(', m[0].search(/\(/));
@@ -372,7 +395,7 @@ function routes(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
   if (f.lang === 'js') {
     if (/\b(express|Router|fastify|Fastify|Hono|Koa|restify)\s*(?:\.Router\s*)?[(<]/.test(mask) || /['"](express|fastify|hono|koa|@koa\/router|restify)['"]/.test(code)) {
       const made = new Set([...matches(ROUTER_MADE, code)].map((m) => m[1]));
-      const re = new RegExp(`\\b(\\w+)\\.(${VERBS}|all)\\(\\s*${STR}`, 'gi');
+      const re = new RegExp(`\\b(\\w+)\\.(${VERBS}|all)(?:<[^()]{0,240}>)?\\(\\s*${STR}`, 'gi');
       for (const m of matches(re, code)) {
         if (!ROUTER_NAME.test(m[1]) && !made.has(m[1])) continue;
         const path = m[3] ?? m[4] ?? m[5];
@@ -380,25 +403,33 @@ function routes(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
         if (!path.startsWith('/') && path !== '*') continue;
         if (callArgs(mask, open).length < 2) continue; // app.get('port') reads a setting
         fromCall(m, m[2].toLowerCase() === 'all' ? 'ANY' : m[2], path);
+        on(m[1]);
       }
       for (const m of matches(new RegExp(`\\.route\\(\\s*${STR}\\s*\\)`, 'g'), code)) {
         const path = m[1] ?? m[2] ?? m[3];
+        const router = /(\w+)\s*$/.exec(mask.slice(Math.max(0, m.index - 60), m.index))?.[1];
         const chain = mask.slice(m.index + m[0].length, statementEnd(mask, m.index));
         for (const v of matches(new RegExp(`\\.(${VERBS})\\(`, 'g'), chain)) {
           const at = m.index + m[0].length + v.index;
           const open = at + v[0].length - 1;
           const last = callArgs(mask, open).pop();
           add(at, matchBracket(mask, open), v[1], path, last ? identifiers(mask.slice(last.start, last.end)) : []);
+          if (router) on(router);
         }
       }
-      for (const m of matches(new RegExp(`\\.(?:use|register|route)\\(\\s*${STR}\\s*,`, 'g'), code)) {
+      for (const m of matches(new RegExp(`\\.(use|register|route)\\(\\s*(?:${STR}\\s*,)?`, 'g'), code)) {
         const open = m.index + m[0].indexOf('(');
-        const last = callArgs(mask, open).pop();
-        if (last) {
-          const text = code.slice(last.start, last.end);
-          const inline = /require\(\s*['"]([^'"]+)/.exec(text)?.[1];
-          f.mounts.push({ prefix: m[1] ?? m[2] ?? m[3], ids: inline ? [inline] : identifiers(mask.slice(last.start, last.end)) });
-        }
+        const args = callArgs(mask, open);
+        // Fastify: app.register(boats, { prefix: '/boats' })
+        const options = m[1] === 'register' && args.length > 1 ? /^\s*\{[\s\S]*?\bprefix\s*:\s*['"`]([^'"`\n]*)/.exec(code.slice(args[1].start, args[1].end))?.[1] : undefined;
+        const last = options === undefined ? args.pop() : args[0];
+        if (!last) continue;
+        const prefix = m[2] ?? m[3] ?? m[4] ?? options;
+        const text = code.slice(last.start, last.end);
+        const inline = /require\(\s*['"]([^'"]+)/.exec(text)?.[1];
+        if (prefix === undefined && !inline && !/^\s*\w+(?:\.\w+)?\s*$/.test(text)) continue; // app.use(cors())
+        const router = /(\w+)\s*$/.exec(mask.slice(Math.max(0, m.index - 60), m.index))?.[1];
+        f.mounts.push({ prefix: prefix ?? '', ids: inline ? [inline] : identifiers(mask.slice(last.start, last.end)), on: router });
       }
     }
     // NestJS
@@ -441,18 +472,41 @@ function routes(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
     }
   } else if (f.lang === 'py') {
     const prefixes: Record<string, string> = {};
-    for (const m of matches(/\b(\w+)\s*=\s*(?:APIRouter|Blueprint)\(([^)]*)\)/g, code)) {
-      prefixes[m[1]] = /(?:url_)?prefix\s*=\s*['"]([^'"]*)/.exec(m[2])?.[1] ?? '';
+    const argsAt = (open: number) => callArgs(mask, open).map((a) => code.slice(a.start, a.end).trim());
+    const prefixIn = (args: string[]) => args.map((a) => /^(?:url_)?prefix\s*=\s*['"]([^'"]*)/.exec(a)?.[1]).find((p) => p !== undefined);
+    for (const m of matches(/\b(\w+)\s*=\s*(?:APIRouter|Blueprint)\(/g, mask)) prefixes[m[1]] = prefixIn(argsAt(m.index + m[0].length - 1)) ?? '';
+    for (const m of matches(/@(\w+)\.(get|post|put|patch|delete|route|websocket)\(\s*['"]([^'"\n]*)['"]/g, code)) {
+      const end = matchBracket(mask, m.index + m[0].indexOf('('));
+      const u = nextUnit(end);
+      const methods = /\bmethods\s*=\s*[[({]([^\])}]*)/.exec(code.slice(m.index, end))?.[1].match(/\w+/g) ?? ['GET'];
+      const own = Object.hasOwn(prefixes, m[1]) ? prefixes[m[1]] : '';
+      add(m.index, u?.end ?? m.index, m[2] === 'websocket' || (m[2] === 'route' && methods.length > 1) ? 'ANY' : m[2] === 'route' ? methods[0] : m[2], own + m[3], u ? [u.name] : []);
+      on(m[1], own);
     }
-    for (const m of matches(/@(\w+)\.(get|post|put|patch|delete|route|websocket)\(\s*['"]([^'"\n]*)['"]([^\n]*)/g, code)) {
-      const u = nextUnit(m.index + 1);
-      const flask = /methods\s*=\s*\[\s*['"](\w+)/.exec(m[4])?.[1];
-      add(m.index, u?.end ?? m.index, m[2] === 'route' ? flask ?? 'GET' : m[2] === 'websocket' ? 'ANY' : m[2], (prefixes[m[1]] ?? '') + m[3], u ? [u.name] : []);
+    for (const m of matches(/\b(\w+)\.(include_router|register_blueprint)\(/g, mask)) {
+      const args = argsAt(m.index + m[0].length - 1);
+      if (!/^\w+(?:\.\w+)*$/.test(args[0] ?? '')) continue;
+      const prefix = prefixIn(args);
+      f.mounts.push({ prefix: prefix ?? '', ids: args[0].split('.'), on: m[1], ...(prefix && m[2] === 'register_blueprint' ? { instead: true } : {}) });
     }
-    for (const m of matches(/\.include_router\(\s*(\w+(?:\.\w+)?)[^)]*?prefix\s*=\s*['"]([^'"]*)/g, code)) f.mounts.push({ prefix: m[2], ids: m[1].split('.') });
     if (/\burlpatterns\b/.test(code)) {
       for (const m of matches(/\b(?:re_)?path\(\s*r?['"]([^'"\n]*)['"]\s*,\s*([\w.]+)/g, code)) {
-        if (m[2] !== 'include') add(m.index, m.index, 'ANY', '/' + m[1].replace(/[\^$]/g, ''), m[2].split('.'));
+        const path = m[1].replace(/\(\?P(<\w+>)(?:[^()]|\([^()]*\))*\)/g, '$1').replace(/[\^$]/g, '');
+        if (m[2] !== 'include') {
+          add(m.index, m.index, 'ANY', '/' + path, m[2].split('.'));
+          continue;
+        }
+        const what = /^\(\s*\(?\s*(?:['"]([\w.]+)['"]|(\w+)\.urls\b)/.exec(code.slice(m.index + m[0].length, m.index + m[0].length + 200));
+        if (what) f.mounts.push({ prefix: path, ids: (what[1] ?? what[2]).split('.') });
+      }
+      // Django REST framework: router.register('books', BookViewSet) is a list and its items.
+      if (/Router\(/.test(mask)) {
+        for (const m of matches(/\b(\w+)\.register\(\s*r?['"]([^'"\n]*)['"]\s*,\s*([\w.]+)/g, code)) {
+          for (const item of ['', '/<pk>']) {
+            add(m.index, m.index, 'ANY', `/${m[2]}${item}`, m[3].split('.'));
+            on(m[1]);
+          }
+        }
       }
     }
   } else if (f.lang === 'jvm') {
@@ -500,13 +554,17 @@ function calls(c: Cleaned, f: FileFacts, line: (p: number) => number, endpoints:
     for (const m of anchored(METHOD_CALL, METHOD_ANCHOR, receiverStart, code)) {
       if (NOT_HTTP.test(m[1])) continue;
       const url = refOf(m, 3);
+      if (url.text !== undefined) url.text = whole(code, mask, url.text, m.index + m[0].length);
       const known = /(api|axios|http|client|dio|request|fetch|service|instance)\w*$/i.test(m[1]);
-      if (url.text !== undefined ? !looksLikeUrl(url.text) && !(known && /^[\w-]+\/[\w$]/.test(url.text)) : !known) continue;
+      // api.get('boats'): only for what can be nothing but an HTTP client, and not for Express, where it reads a setting.
+      const plain = !f.routes.length && /^(?:\w*api|axios|dio|ky|\w*(?:api|axios|dio)(?:client|instance))$/i.test(m[1]) && /^[a-z][\w-]*$/.test(url.text ?? '') && /^\s*[,)]/.test(code.slice(m.index + m[0].length, m.index + m[0].length + 80));
+      if (url.text !== undefined ? !looksLikeUrl(url.text) && !plain && !(known && /^[\w-]+\/[\w$]/.test(url.text)) : !known) continue;
       add(m.index, m[2].replace('Uri', '').toUpperCase(), url);
     }
     // fetch(`${base}/x`, { method: 'POST' }), apiFetch<T>('/x'), axios({...})
     for (const m of anchored(FETCH_CALL, FETCH_ANCHOR, wordStart, code)) {
-      const text = m[2] ?? m[3] ?? m[4];
+      let text = m[2] ?? m[3] ?? m[4];
+      if (text !== undefined) text = whole(code, mask, text, m.index + m[0].length);
       if (text !== undefined && !looksLikeUrl(text)) continue;
       const open = m.index + m[0].indexOf('(');
       const rest = code.slice(open, matchBracket(mask, open));
@@ -519,16 +577,23 @@ function calls(c: Cleaned, f: FileFacts, line: (p: number) => number, endpoints:
       const open = m.index + m[0].length - 1;
       const body = code.slice(open, matchBracket(mask, open));
       const url = new RegExp(`\\burl\\s*:\\s*${PLUS}${ARG}`).exec(body);
-      if (url) add(m.index, /\bmethod\s*:\s*['"](\w+)/.exec(body)?.[1].toUpperCase() ?? 'GET', refOf(url, 1));
+      if (!url) continue;
+      const ref = refOf(url, 1);
+      if (ref.text !== undefined) ref.text = whole(code, mask, ref.text, open + url.index + url[0].length);
+      add(m.index, /\bmethod\s*:\s*['"](\w+)/.exec(body)?.[1].toUpperCase() ?? 'GET', ref);
     }
     // The project's own helpers: download(`/api/statement?…`), post('/v1/x'). The path gives them away.
     const hasApiPath = /\/(api|v\d)\/\w/.test(code);
     for (const m of hasApiPath ? matches(/\b\w+(?:<[^()]{0,240}>)?\(\s*(?:'([^'\n]*)'|"([^"\n]*)"|`([^`]*)`)/g, code) : []) {
-      const text = m[1] ?? m[2] ?? m[3];
+      const text = whole(code, mask, m[1] ?? m[2] ?? m[3], m.index + m[0].length);
       if (!/^(?:\$\{[^}]*\}|\$\w+)?\/(api|v\d)\/\w/.test(text) || f.calls.some((x) => x.pos <= m.index && m.index < x.pos + 200 && x.url.text === text)) continue;
       if (/^(use|route|register|path|include|startsWith|includes|test|match)\b/.test(m[0])) continue;
       const verb = /^\w*?(get|post|put|patch|delete)/i.exec(m[0])?.[1];
       add(m.index, verb?.toUpperCase() ?? 'ANY', { text });
+    }
+    // Dart: http.MultipartRequest('POST', Uri.parse('$base/upload'))
+    for (const m of f.lang === 'dart' ? matches(new RegExp(`\\b(?:Multipart|Streamed)?Request\\(\\s*['"](GET|POST|PUT|PATCH|DELETE)['"]\\s*,\\s*${URI}${PLUS}${STR}`, 'g'), code) : []) {
+      add(m.index, m[1], { text: whole(code, mask, m[2] ?? m[3] ?? m[4], m.index + m[0].length) });
     }
     // Retrofit
     if (f.lang === 'jvm' || f.lang === 'dart') {
@@ -596,6 +661,11 @@ function stores(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
     add(m.index, { text: m[1][0].toUpperCase() + m[1].slice(1) }, 'Database', WRITE.test(`.${m[2]}(`) ? 'write' : 'read');
     f.stores[f.stores.length - 1].prisma = true;
   }
+  // `export const db = new PrismaClient()`, and the `tx` of a transaction.
+  for (const m of f.lang === 'js' ? matches(/\b(?:db|tx)\.([a-z]\w*)\.(findMany|findUnique|findFirst|findUniqueOrThrow|findFirstOrThrow|create|createMany|update|updateMany|upsert|delete|deleteMany|count|aggregate|groupBy)\(/g, mask) : []) {
+    add(m.index, { text: m[1][0].toUpperCase() + m[1].slice(1) }, 'Database', WRITE.test(`.${m[2]}(`) ? 'write' : 'read');
+    Object.assign(f.stores[f.stores.length - 1], { prisma: true, maybe: true });
+  }
 
   // ORM models. Uses of the model class are found in link.ts, once all models are known.
   const model = (re: RegExp, engine: string, name = 1, cls = 1) => {
@@ -605,6 +675,9 @@ function stores(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
   if (/mongoose/.test(code)) model(/(?<!mongoose\.)\bmodel(?:<[^(]*>)?\(\s*['"](\w+)['"]/g, 'MongoDB');
   model(/\bsequelize\.define\(\s*['"](\w+)['"]/g, 'Database');
   model(/@Entity\(\s*(?:name\s*=\s*)?\{?\s*(?:name:\s*)?['"](\w+)['"][^)]*\)[\s\S]{0,200}?\bclass\s+(\w+)/g, 'Database', 1, 2);
+  // Without a name, the table is called after the class.
+  if (f.lang === 'js') model(/@Entity\(\s*\)[\s\S]{0,200}?\bclass\s+(\w+)/g, 'Database');
+  if (/@nestjs\/mongoose/.test(code)) model(/@Schema\([^)]*\)[\s\S]{0,200}?\bclass\s+(\w+)/g, 'MongoDB');
   model(/\b(?:const|let)\s+(\w+)\s*=\s*(?:pg|mysql|sqlite)Table\(\s*['"](\w+)['"]/g, 'Database', 2, 1);
   model(/^class\s+(\w+)\([^)]*\bmodels\.Model\b/gm, 'Database');
   const named = [...matches(/__tablename__\s*=\s*['"](\w+)['"]/g, code)];
@@ -648,6 +721,22 @@ function modelOps(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
     const u = f.units.find((x) => x.start <= m.index && m.index < x.end) ?? f.routes.find((r) => r.pos <= m.index && m.index < r.end && r.end !== Infinity);
     if (!u) continue;
     if (/\.(?:save|add|add_all|persist|bulk_create)\(/.test(mask.slice(m.index, u.end))) add(m.index, m[1], 'write');
+  }
+}
+
+/** `constructor(private repo: Repository<User>)`, then `this.repo.find()`: the model is only named at the top of the class. */
+function repositories(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
+  const { mask } = c;
+  const models = new Map([...matches(/\b(\w+)[?!]?:\s*(?:\w+\.)?(?:Repository|Model)<\s*(\w+?)(?:Document)?\s*>/g, mask)].map((m) => [m[1], m[2]]));
+  if (!models.size) return;
+  for (const m of matches(/\bthis\s*\.\s*(\w+)(?=\s*\.)/g, mask)) {
+    const name = models.get(m[1]);
+    const unit = name && f.units.find((u) => u.start <= m.index && m.index < u.end);
+    if (!unit) continue;
+    const chain = chainAt(mask, m.index);
+    const op: FlowOp | undefined = MODEL_WRITE.test(chain) ? 'write' : MODEL_READ.test(chain) ? 'read' : undefined;
+    if (op) f.modelOps.push({ pos: m.index, line: line(m.index), name, op });
+    if (!unit.ids.includes(name)) unit.ids.push(name);
   }
 }
 
@@ -732,6 +821,15 @@ function sqlTables(code: string, f: FileFacts, line: (p: number) => number): voi
 
 // ---------- navigation ----------
 
+/** `<Route … />`, and not `<Route …>` with others in it. */
+function closesItself(mask: string, tag: number): boolean {
+  for (let i = tag; i < Math.min(mask.length, tag + 4000); i++) {
+    if (mask[i] === '{') i = matchBracket(mask, i) - 1;
+    else if (mask[i] === '>') return mask[i - 1] === '/';
+  }
+  return true;
+}
+
 /** A page that is only a door: `export { default } from './Login'`, or the import and `export default Login`. */
 function defaultFrom(c: Cleaned, f: FileFacts): FileFacts['defaultFrom'] {
   const again = /\bexport\s*\{([^}]*)\}\s*from\s*['"]([^'"\n]+)['"]/g;
@@ -744,8 +842,40 @@ function defaultFrom(c: Cleaned, f: FileFacts): FileFacts['defaultFrom'] {
   return spec ? { spec, name } : undefined;
 }
 
+/** The path of a route inside of another one: "users" in "/admin" is "/admin/users". */
+function inside(parent: string | undefined, path: string): string {
+  if (!path) return parent ?? '';
+  return path.startsWith('/') || !parent ? path : `${parent.replace(/\/?\*?$/, '')}/${path}`;
+}
+
+/** Router entries as objects with `children`: position of `path:` or `index:` -> the whole path. */
+function nestedPaths({ code, mask }: Cleaned): Map<number, string> {
+  const out = new Map<number, string>();
+  if (!/\bchildren\s*:/.test(mask)) return out;
+  const hits = [...matches(new RegExp(`\\bpath:\\s*${STR}|\\bindex:\\s*true\\b`, 'g'), code)];
+  /** Per open bracket, the path of the routes in it. */
+  const open: (string | undefined)[] = [];
+  let at = 0;
+  for (const m of hits) {
+    for (; at < m.index; at++) {
+      const ch = mask[at];
+      if (ch === '{' || ch === '[' || ch === '(') open.push(open[open.length - 1]);
+      else if (ch === '}' || ch === ']' || ch === ')') open.pop();
+    }
+    const path = inside(open[open.length - 1], m[1] ?? m[2] ?? m[3] ?? '') || '/';
+    out.set(m.index, path);
+    if (open.length) open[open.length - 1] = path;
+  }
+  return out;
+}
+
 function navigation(c: Cleaned, f: FileFacts, line: (p: number) => number): void {
   const { code, mask } = c;
+  /** Like refOf for a match that ends with the address. */
+  const address = (m: RegExpExecArray, at: number): Ref => {
+    const ref = refOf(m, at);
+    return ref.text === undefined ? ref : { text: whole(code, mask, ref.text, m.index + m[0].length) };
+  };
   const nav = (pos: number, target: Ref) => {
     if (target.text !== undefined || target.constant) f.navs.push({ pos, line: line(pos), target });
   };
@@ -759,20 +889,37 @@ function navigation(c: Cleaned, f: FileFacts, line: (p: number) => number): void
     f.defaultFrom = defaultFrom(c, f);
     const own = /\bcreate(?:Lazy)?FileRoute\(\s*['"]([^'"\n]*)['"]/.exec(code);
     if (own && /\bcomponent\s*:/.test(mask)) f.fileRoute = own[1];
-    for (const m of matches(/<(?:\w+\.)?(Screen|Route)\b/g, mask)) {
+    /** The <Route>s around this place: their whole path. */
+    const around: (string | undefined)[] = [];
+    for (const m of matches(/<(\/?)(?:\w+\.)?(Screen|Route)\b/g, mask)) {
+      if (m[1]) {
+        if (m[2] === 'Route') around.pop();
+        continue;
+      }
       const next = mask.slice(m.index + 5).search(/<(?:\w+\.)?(?:Screen|Route)\b/);
       const tag = code.slice(m.index, m.index + Math.min(next < 0 ? 600 : next + 5, 600));
       const key = new RegExp(`\\b(?:name|path)=\\{?\\s*${ARG}`).exec(tag);
       const comp = /\b(?:component|element|render)=\{([\s\S]*)/.exec(tag);
+      const parent = around[around.length - 1];
+      const ref = key ? refOf(key, 1) : { text: parent || '/' };
+      if (m[2] === 'Route') {
+        if (ref.text !== undefined) ref.text = inside(parent, ref.text);
+        if (!closesItself(mask, m.index)) around.push(key ? ref.text : parent);
+      }
       // `element={<Guard><Page/></Guard>}`: keep all names, link.ts takes the innermost screen.
       if (comp && (key || /\bindex\b/.test(tag))) {
         const from = m.index + comp.index + comp[0].indexOf('{');
         const value = code.slice(from, Math.min(matchBracket(mask, from), m.index + tag.length + 200));
-        def(key ? refOf(key, 1) : { text: '/' }, value, m[1] === 'Route');
+        def(ref, value, m[2] === 'Route');
       }
     }
-    for (const m of matches(new RegExp(`\\bpath:\\s*${STR}(?:(?!\\bpath:)[\\s\\S]){0,160}?\\b(?:element|component):\\s*(<?[\\w./]+)`, 'g'), code)) {
-      def({ text: m[1] ?? m[2] ?? m[3] }, m[4], true);
+    const nested = nestedPaths(c);
+    for (const m of matches(new RegExp(`\\b(?:path:\\s*${STR}|index:\\s*true\\b)(?:(?!\\b(?:path|index):)[\\s\\S]){0,160}?\\b(?:element|[cC]omponent):\\s*(<?[\\w./]+)`, 'g'), code)) {
+      // `element: <Guard><Page/></Guard>,` up to the comma: as above, all names.
+      const from = m.index + m[0].length - m[4].length;
+      let to = from;
+      while (to < mask.length && to < from + 400 && !',}])'.includes(mask[to])) to = '{[('.includes(mask[to]) ? matchBracket(mask, to) : to + 1;
+      def({ text: nested.get(m.index) ?? m[1] ?? m[2] ?? m[3] ?? '/' }, code.slice(from, to), true);
     }
     // Vue: component: () => import('./About.vue'). Angular: loadComponent: () => import('./about').then((m) => m.About)
     const lazy = `\\b(?:component|loadComponent|Component):\\s*\\(\\)\\s*=>\\s*import\\(\\s*(?:/\\*[^*]*\\*/\\s*)?['"]([^'"\\n]+)['"]\\s*\\)(?:\\s*\\.then\\(\\s*\\(?\\w+\\)?\\s*=>\\s*\\w+\\.(\\w+))?`;
@@ -781,23 +928,36 @@ function navigation(c: Cleaned, f: FileFacts, line: (p: number) => number): void
       let name = m[5] ?? (parts.at(-1) ?? 'Page').replace(/(?:^|\W+)(\w)/g, (_, x: string) => x.toUpperCase());
       while (f.bindings[name] && f.bindings[name] !== m[4]) name += '2';
       f.bindings[name] = m[4];
-      f.navDefs.push({ key: { text: m[1] ?? m[2] ?? m[3] }, components: [name], path: true });
+      f.navDefs.push({ key: { text: nested.get(m.index) ?? m[1] ?? m[2] ?? m[3] }, components: [name], path: true });
     }
-    for (const m of matches(new RegExp(`\\b(?:navigate|navigation\\??\\.(?:navigate|push|replace)|router\\.(?:push|replace)|redirect|history\\.push)\\(\\s*(?:\\{\\s*pathname:\\s*)?${ARG}`, 'g'), code)) nav(m.index, refOf(m, 1));
-    for (const m of matches(new RegExp(`\\b(?:href|to)=\\{?\\s*${ARG}`, 'g'), code)) nav(m.index, refOf(m, 1));
+    // const go = useNavigate()
+    const go = [...matches(/\b(?:const|let)\s+(\w+)\s*=\s*useNavigate\(/g, mask)].map((m) => `${m[1]}|`).join('');
+    for (const m of matches(new RegExp(`\\b(?:${go}navigate|navigation\\??\\.(?:navigate|push|replace)|router\\.(?:push|replace)|redirect|history\\.push)\\(\\s*(?:\\{\\s*pathname:\\s*)?${ARG}`, 'g'), code)) nav(m.index, address(m, 1));
+    for (const m of matches(new RegExp(`\\b(?:href|to)=\\{?\\s*${ARG}`, 'g'), code)) nav(m.index, address(m, 1));
     for (const m of matches(/\breset\(\s*\{[\s\S]{0,120}?name:\s*['"](\w+)['"]/g, code)) nav(m.index, { text: m[1] });
   } else if (f.lang === 'dart') {
     const starts = [...matches(/\b(?:GetPage|GoRoute)\s*(?:<[^>]*>)?\(/g, mask)];
+    const around: { end: number; path?: string }[] = [];
     starts.forEach((m, i) => {
-      const end = Math.min(starts[i + 1]?.index ?? Infinity, matchBracket(mask, m.index + m[0].length - 1));
-      const body = code.slice(m.index + m[0].length, end);
-      const key = new RegExp(`\\b(?:name|path):\\s*${ARG}`).exec(body);
+      const close = matchBracket(mask, m.index + m[0].length - 1);
+      const body = code.slice(m.index + m[0].length, Math.min(starts[i + 1]?.index ?? Infinity, close));
       const value = /\b(?:page|builder|pageBuilder):([\s\S]*)/.exec(body);
-      if (key && value) def(refOf(key, 1), value[1], true);
+      if (!m[0].startsWith('GoRoute')) {
+        const key = new RegExp(`\\b(?:name|path):\\s*${ARG}`).exec(body);
+        if (key && value) def(refOf(key, 1), value[1], true);
+        return;
+      }
+      while (around.length && around[around.length - 1].end <= m.index) around.pop();
+      const [path, name] = ['path', 'name'].map((word) => new RegExp(`\\b${word}:\\s*${ARG}`).exec(body));
+      const ref = path ? refOf(path, 1) : {};
+      if (ref.text !== undefined) ref.text = inside(around[around.length - 1]?.path, ref.text);
+      around.push({ end: close, path: ref.text });
+      if (path && value) def(ref, value[1], true);
+      if (name && value) def(refOf(name, 1), value[1], false); // context.goNamed('login')
     });
     // The first pattern starts at every word, the check only at colons.
     if (/:\s*\(\s*(?:BuildContext\s+)?\w+\s*\)\s*=>/.test(code)) for (const m of matches(new RegExp(`${ARG}\\s*:\\s*\\(\\s*(?:BuildContext\\s+)?\\w+\\s*\\)\\s*=>\\s*(?:const\\s+)?([A-Z]\\w+)`, 'g'), code)) def(refOf(m, 1), m[5], true);
-    for (const m of matches(new RegExp(`\\b(?:Get\\.(?:toNamed|offNamed|offAllNamed|offAndToNamed)|pushNamed|pushReplacementNamed|pushNamedAndRemoveUntil|popAndPushNamed|(?:context|router|GoRouter\\.of\\(context\\))\\.(?:go|push|replace|goNamed|pushNamed))\\(\\s*(?:context\\s*,\\s*)?${ARG}`, 'g'), code)) nav(m.index, refOf(m, 1));
+    for (const m of matches(new RegExp(`\\b(?:Get\\.(?:toNamed|offNamed|offAllNamed|offAndToNamed)|pushNamed|pushReplacementNamed|pushNamedAndRemoveUntil|popAndPushNamed|(?:context|router|GoRouter\\.of\\(context\\))\\.(?:go|push|replace|goNamed|pushNamed))\\(\\s*(?:context\\s*,\\s*)?${ARG}`, 'g'), code)) nav(m.index, address(m, 1));
     for (const m of matches(/\b(?:Get\.(?:to|off|offAll)|(?:MaterialPageRoute|CupertinoPageRoute|PageRouteBuilder)(?:<[^>]*>)?)\(([\s\S]{0,220}?)=>\s*(?:const\s+)?([A-Z]\w+)/g, code)) nav(m.index, { constant: m[2] });
   } else if (f.lang === 'swift') {
     for (const m of matches(/\bNavigationLink\([\s\S]{0,120}?\b([A-Z]\w+(?:View|Screen))\(/g, code)) nav(m.index, { constant: m[1] });

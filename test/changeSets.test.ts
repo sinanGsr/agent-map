@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ChangeSetStore, FS_TOOL, makeLabel, mergeState, summarize } from '../src/model/changeSets';
+import { ChangeSetStore, FS_TOOL, STALE_MS, makeLabel, mergeState, summarize } from '../src/model/changeSets';
 import type { AgentEvent } from '../src/model/events';
 
 const prompt = (ts: number, text: string, session = 'S1'): AgentEvent => ({ kind: 'prompt', ts, session, prompt: text });
@@ -33,6 +33,27 @@ describe('change set grouping', () => {
     expect(summarize(first)).toBe('edited 1');
     expect(second.steps).toHaveLength(1);
     expect(s.newest()).toBe(second);
+  });
+
+  it('takes a file changed just before the end, though the watcher is asked after it', () => {
+    const s = new ChangeSetStore();
+    s.apply(prompt(1000, 'p'));
+    s.apply(stop(2000));
+    expect(s.applyFs('change', 'by-sed.ts', 1900)).toBe(true);
+    expect(s.applyFs('change', 'by-hand.ts', 2100)).toBe(false);
+    expect(s.sets[0].steps.map((x) => x.path)).toEqual(['by-sed.ts']);
+  });
+
+  it('says so when a session that seemed finished goes on', () => {
+    const s = new ChangeSetStore();
+    s.apply(prompt(1, 'p'));
+    expect(s.apply(tool(2, 'Bash', undefined))).toBe(false);
+    expect(s.apply(tool(STALE_MS + 10, 'Bash', undefined))).toBe(true);
+    s.apply(stop(STALE_MS + 20));
+    expect(s.apply(tool(STALE_MS + 20, 'Bash', undefined))).toBe(false); // a late report from before the end
+    expect(s.running(STALE_MS + 21)).toBeUndefined();
+    expect(s.apply(tool(STALE_MS + 30, 'Bash', undefined))).toBe(true);
+    expect(s.running(STALE_MS + 31)).toBe(s.sets[0]);
   });
 
   it('merges consecutive identical steps (chunked reads) but keeps the order otherwise', () => {

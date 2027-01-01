@@ -119,20 +119,23 @@ export class ChangeSetStore {
       case 'tool': {
         // Any tool call (even Bash, with no file) shows the session is alive. See running().
         const cur = this.current.get(e.session);
+        // It can go on after its end without a new prompt: a background agent wakes Claude, or a test run was very long.
+        const woke = !!cur && (cur.endedAt === null ? e.ts - cur.lastActivity > STALE_MS : e.ts > cur.endedAt);
+        if (cur && woke) cur.endedAt = null;
         if (cur) cur.lastActivity = Math.max(cur.lastActivity, e.ts);
-        if (!e.path) return false;
+        if (!e.path) return woke;
         const key = e.id ?? `${e.session}|${e.path}`;
         if (e.phase === 'pre') {
           if (e.existed !== undefined) {
             if (this.existed.size > 1000) this.existed.clear(); // pre without post (denied tool)
             this.existed.set(key, e.existed);
           }
-          return false;
+          return woke;
         }
         const action = toolAction(e.tool, this.existed.get(key));
         this.existed.delete(key);
-        if (!action) return false;
-        const set = this.current.get(e.session) ?? this.open(e.session, e.ts, '', undefined, 'Earlier activity');
+        if (!action) return woke;
+        const set = cur ?? this.open(e.session, e.ts, '', undefined, 'Earlier activity');
         this.addStep(set, { ts: e.ts, action, path: e.path, tool: e.tool, added: e.added, removed: e.removed });
         return true;
       }
@@ -160,11 +163,12 @@ export class ChangeSetStore {
    * The most recently active change set that has not received Stop yet. Stop does not fire
    * when the user interrupts Claude, so a set with no hook event for STALE_MS counts as finished;
    * otherwise every later edit by hand would be blamed on the agent.
+   * `now` may be a moment ago: the watcher's last files are looked at when the set has already ended.
    */
   running(now: number): ChangeSet | undefined {
     let best: ChangeSet | undefined;
     for (const set of this.current.values()) {
-      if (set.endedAt !== null || now - set.lastActivity > STALE_MS) continue;
+      if ((set.endedAt !== null && set.endedAt <= now) || now - set.lastActivity > STALE_MS) continue;
       if (!best || set.lastActivity > best.lastActivity) best = set;
     }
     return best;

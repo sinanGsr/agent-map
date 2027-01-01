@@ -111,7 +111,7 @@ Drag the left edge of the chat to make it wider or narrower; double-click it for
 ## Impact analysis: what breaks if I change this?
 1. Click a card, then **What breaks if I change this?** Or right-click a file in the Explorer or editor and choose **What Breaks If I Change This File?**
 2. Affected screens and routes turn amber. The list on the right shows the line of code that connects them.
-3. After Claude has worked, click **What may Claude's changes break?** in the bar below the map to do the same for all files it changed.
+3. After Claude has worked, click **What may this prompt break?** in the bar below the map to do the same for all files it changed. Tick off each screen you have tested.
 
 It says "may be affected": it follows links in the code, it does not run anything, and it cannot follow links the map missed.
 

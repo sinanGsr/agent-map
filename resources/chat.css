@@ -132,6 +132,8 @@ label.c-option:hover { background: var(--vscode-list-hoverBackground); }
 .c-folder { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 11px; color: var(--dim); }
 .c-new { flex: none; padding: 0 5px; border-radius: 4px; font-size: 10px; line-height: 15px; color: var(--created); background: color-mix(in srgb, var(--created) 15%, transparent); }
 .c-new.gone { color: var(--deleted); background: color-mix(in srgb, var(--deleted) 15%, transparent); }
+.c-reach { flex: none; padding: 0 5px; border-radius: 4px; font-size: 11px; line-height: 18px; white-space: nowrap; color: var(--dim); }
+.c-reach:hover { color: var(--vscode-textLink-foreground); text-decoration: underline; }
 /* No room for words: the icons stay, and so does a question. */
 @container (max-width: 330px) { .c-all { padding: 0 5px; } .c-all:not(.asking) > span { display: none; } }
 @container (max-width: 270px) { .c-changehead:has(.asking) .c-count { display: none; } }

@@ -148,9 +148,11 @@ export class AgentService implements vscode.Disposable {
   /** A closed terminal says nothing any more. Tell the views when that counts as finished, or the map waits forever. */
   private watchForSilence(): void {
     clearTimeout(this.staleTimer);
-    const set = this.selected();
-    if (!set || !this.isRunning(set)) return;
-    this.staleTimer = setTimeout(() => this.setsChanged.fire(), set.lastActivity + STALE_MS - Date.now() + 1000);
+    // Every session, not only the one shown: the list and the warning about lost calls wait for all of them.
+    const running = this.store.sets.filter((s) => this.isRunning(s));
+    if (!running.length) return;
+    const first = Math.min(...running.map((s) => s.lastActivity));
+    this.staleTimer = setTimeout(() => this.setsChanged.fire(), first + STALE_MS - Date.now() + 1000);
   }
 
   isRunning(set: ChangeSet): boolean {

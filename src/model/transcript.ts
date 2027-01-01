@@ -11,11 +11,18 @@ export interface TranscriptEnv {
 }
 
 const PROMPT_MAX = 300;
+/** What Claude Code answered itself, without Claude: /model, /usage, or a command typed after "!". */
+const LOCAL_ANSWER = /^\s*<(local-command-std|bash-std)/;
+/** A line the user typed that Claude may never see. */
+const SHELL = /^\s*<bash-input>([\s\S]*?)<\/bash-input>/;
+const COMMAND = /<command-name>/;
 const INTERRUPTED = '[Request interrupted by user';
 
 export class TranscriptReader {
   /** Tool calls without a result yet. */
   private readonly calls = new Map<string, { tool: string; input: Json; path?: string }>();
+  /** A typed command, held back until the next line tells who answers it. Otherwise "/model" would count as work that never ends. */
+  private held: AgentEvent | undefined;
 
   constructor(
     private readonly session: string,
@@ -30,12 +37,19 @@ export class TranscriptReader {
     } catch {
       return [];
     }
+    if (isObject(m) && m.type === 'system' && m.subtype === 'local_command') this.held = undefined;
     if (!isObject(m) || m.isSidechain === true || !isObject(m.message)) return [];
     const ts = Date.parse(str(m.timestamp) ?? '');
     if (Number.isNaN(ts)) return [];
-    if (m.type === 'assistant') return this.assistant(m, m.message, ts);
+    if (m.type === 'assistant') return [...this.release(), ...this.assistant(m, m.message, ts)];
     if (m.type === 'user') return this.user(m, m.message, ts);
     return [];
+  }
+
+  private release(): AgentEvent[] {
+    const { held } = this;
+    this.held = undefined;
+    return held ? [held] : [];
   }
 
   private assistant(m: Json, message: Json, ts: number): AgentEvent[] {
@@ -69,9 +83,19 @@ export class TranscriptReader {
       return [{ ...tool, phase: 'pre', existed: created === undefined ? undefined : !created }, { ...tool, phase: 'post' }];
     });
     const text = str(message.content) ?? blocks.map((b) => str(b.text) ?? '').join('');
+    if (LOCAL_ANSWER.test(text)) {
+      this.held = undefined;
+      return events;
+    }
+    events.unshift(...this.release());
     if (text.startsWith(INTERRUPTED)) return [...events, { kind: 'stop', ts, session }];
     const prompt = promptOf(m);
-    if (prompt) events.push({ kind: 'prompt', ts, session, prompt: prompt.text.slice(0, PROMPT_MAX) });
+    if (prompt) {
+      const shell = SHELL.exec(text);
+      const event: AgentEvent = { kind: 'prompt', ts, session, prompt: (shell ? `! ${shell[1]}` : prompt.text).slice(0, PROMPT_MAX) };
+      if (shell || COMMAND.test(text)) this.held = event;
+      else events.push(event);
+    }
     return events;
   }
 }

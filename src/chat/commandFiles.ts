@@ -3,11 +3,10 @@
 // Git: the commit and the texts that are not committed are noted when the user sends a message, and after a command
 // everything is compared with that. Only reads; Git never gets a command that changes the repository.
 // No `vscode` here, so it is unit-tested with real repositories.
-import { execFile } from 'node:child_process';
 import { lstatSync, type Stats } from 'node:fs';
 import * as path from 'node:path';
 import { mapLimit } from '../flow/walk';
-import { isExcluded } from '../model/exclude';
+import { different, git, repoDirs } from '../sources/git';
 import { stateOf, TEXT_MAX, TOO_LARGE, type FileState } from './changes';
 
 /** More is a switch of branches or a generator. Nobody goes through that list, and Git is the better tool for it. */
@@ -16,9 +15,9 @@ export const LIST_MAX = 200;
 const KEEP_FILES = 2000;
 const KEEP_BYTES = 32 * 1024 * 1024;
 const NOT_KEPT: FileState = { kind: 'opaque', why: 'There were too many uncommitted files to remember them all.' };
+const LINK: FileState = { kind: 'opaque', why: 'It was a symbolic link.' };
 /** Git's name for "nothing", for a repository without a commit. */
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
-const GIT_MS = 15_000;
 const AT_ONCE = 4;
 /** The clock of the disk may be a little behind ours. */
 const MARGIN_MS = 20;
@@ -47,12 +46,12 @@ interface Folder {
 export class Baseline {
   private constructor(private readonly folders: Folder[], private readonly takenAt: number, private readonly read: (abs: string) => FileState) {}
 
-  /** Folders without Git are left out. */
+  /** Folders without Git are left out, but not the repositories right inside of them. */
   static async take(dirs: string[], read: (abs: string) => FileState): Promise<Baseline> {
     const at = Date.now();
     const folders: Folder[] = [];
     const room = { files: KEEP_FILES, bytes: KEEP_BYTES };
-    for (const dir of dirs) {
+    for (const dir of await repoDirs(dirs)) {
       const folder = await takeFolder(dir, read, room).catch(() => undefined);
       if (folder) folders.push(folder);
     }
@@ -62,6 +61,8 @@ export class Baseline {
   /** The files written in one of these spans. A number: that many, too many to list. */
   async touched(spans: Span[]): Promise<Touched[] | number> {
     const found = new Map<string, { folder: Folder; rel: string; inCommit: boolean; info?: Stats }>();
+    /** Files we know under a name that is still there, by file. See `sameFile`. */
+    const known = new Map<string, { rel: string; inCommit: boolean }>();
     let ignoreChanged = false;
     for (const folder of this.folders) {
       const now = await different(folder.dir, folder.commit).catch(() => undefined);
@@ -72,6 +73,7 @@ export class Baseline {
         if (rel.split('/').at(-1) === '.gitignore') ignoreChanged = true;
         const abs = path.join(folder.dir, rel);
         const info = lstat(abs);
+        if (info && (inCommit || folder.kept.has(rel))) known.set(sameFile(abs, info), { rel, inCommit });
         if (!info && folder.kept.get(rel)?.kind === 'missing') continue; // it was gone already
         // ctime, not mtime: `mv` and `cp -p` keep the old mtime.
         if (info && (!info.isFile() || !spans.some((s) => info.ctimeMs >= s.from - MARGIN_MS && info.ctimeMs <= s.to + MARGIN_MS))) continue;
@@ -79,14 +81,25 @@ export class Baseline {
       }
     }
     if (found.size > LIST_MAX) return found.size;
-    return mapLimit([...found], AT_ONCE, async ([abs, { folder, rel, inCommit, info }]) => {
+    const beforeOf = async (folder: Folder, rel: string, inCommit: boolean) => folder.kept.get(rel) ?? (inCommit ? await committed(folder, rel) : undefined);
+    const gone = [...found.values()].filter((f) => !f.info);
+    /** Read once, and only when something may have been moved. */
+    let goneTexts: Promise<(FileState | undefined)[]> | undefined;
+    return mapLimit([...found], AT_ONCE, async ([abs, { folder, rel, inCommit, info }]): Promise<Touched> => {
       const at = info?.ctimeMs;
-      const kept = folder.kept.get(rel);
-      if (kept) return { abs, before: kept, at };
-      if (inCommit) return { abs, before: await committed(folder, rel), at };
-      // Was it there all along, and only ignored until now? Taken for new, a discard would throw it away.
-      if (ignoreChanged && info && info.birthtimeMs < this.takenAt) return { abs, before: undefined, at };
-      return { abs, before: { kind: 'missing' as const }, at };
+      if (inCommit || folder.kept.has(rel)) return { abs, before: await beforeOf(folder, rel, inCommit), at };
+      // "users.ts" is now "Users.ts". Taken for new, a discard would throw the only file away.
+      const other = info && known.get(sameFile(abs, info));
+      if (other) return { abs, before: await beforeOf(folder, other.rel, other.inCommit), at };
+      // Older than the message, so it was there all along: ignored until now, or moved here from where Git does not
+      // look. A discard would throw the only copy away, unless it is the one that is missing in another place.
+      if (info?.birthtimeMs && info.birthtimeMs < this.takenAt) {
+        const now = this.read(abs);
+        goneTexts ??= mapLimit(gone, AT_ONCE, (f) => beforeOf(f.folder, f.rel, f.inCommit));
+        const moved = (await goneTexts).some((text) => sameText(text, now));
+        if (ignoreChanged || !moved) return { abs, before: undefined, at };
+      }
+      return { abs, before: { kind: 'missing' }, at };
     });
   }
 }
@@ -98,6 +111,7 @@ async function takeFolder(dir: string, read: (abs: string) => FileState, room: {
   for (const rel of (await different(dir, commit)).keys()) {
     const abs = path.join(dir, rel);
     const info = lstat(abs);
+    if (info?.isSymbolicLink()) kept.set(rel, LINK);
     if (info && !info.isFile()) continue;
     if (!info) kept.set(rel, { kind: 'missing' });
     else if (info.size > TEXT_MAX) kept.set(rel, TOO_LARGE);
@@ -112,39 +126,22 @@ async function takeFolder(dir: string, read: (abs: string) => FileState, room: {
   return { dir, commit, kept };
 }
 
-/** What is different from the commit, by path relative to the folder. True: the commit has this file. */
-async function different(dir: string, commit: string): Promise<Map<string, boolean>> {
-  const [tracked, fresh] = await Promise.all([
-    git(dir, 'diff', '--name-status', '--no-renames', '--no-ext-diff', '--ignore-submodules', '--relative', '-z', commit, '--', '.'),
-    git(dir, 'ls-files', '--others', '--exclude-standard', '-z', '--', '.'),
-  ]);
-  const out = new Map<string, boolean>();
-  for (const rel of split(fresh)) out.set(rel, false);
-  const parts = split(tracked); // status, path, status, path, ...
-  for (let i = 0; i + 1 < parts.length; i += 2) out.set(parts[i + 1], parts[i] !== 'A');
-  for (const rel of out.keys()) if (rel.endsWith('/') || isExcluded(rel)) out.delete(rel);
-  return out;
-}
-
 /** With the line ends the file has on the disk, which is what `--filters` is for. */
 async function committed(folder: Folder, rel: string): Promise<FileState | undefined> {
   try {
-    return stateOf(await git(folder.dir, 'cat-file', '--filters', `${folder.commit}:./${rel}`));
+    const mode = (await git(folder.dir, 'ls-tree', '-z', folder.commit, '--', rel)).toString().slice(0, 6);
+    if (mode === '120000') return LINK; // its text is the path it points to
+    const state = stateOf(await git(folder.dir, 'cat-file', '--filters', `${folder.commit}:./${rel}`));
+    return state.kind === 'text' ? { ...state, runs: mode === '100755' } : state;
   } catch {
     return undefined;
   }
 }
 
-const split = (out: Buffer): string[] => out.toString('utf8').split('\0').filter(Boolean);
+/** The same for two spellings of one name, on a disk that takes them for the same. */
+const sameFile = (abs: string, info: Stats): string => `${info.dev} ${info.ino} ${abs.toLowerCase()}`;
+const sameText = (a: FileState | undefined, b: FileState): boolean => a?.kind === 'text' && b.kind === 'text' && a.text === b.text;
 
 function lstat(abs: string): Stats | undefined {
   return lstatSync(abs, { throwIfNoEntry: false });
-}
-
-function git(dir: string, ...args: string[]): Promise<Buffer> {
-  return new Promise((done, fail) => {
-    // No optional locks: Claude may run Git at the same moment, and must not find the repository locked.
-    execFile('git', ['--no-optional-locks', '-C', dir, ...args], { encoding: 'buffer', maxBuffer: 64 * 1024 * 1024, timeout: GIT_MS, windowsHide: true },
-      (err, stdout) => (err ? fail(err) : done(stdout)));
-  });
 }

@@ -187,6 +187,13 @@ describe('routers with a short name', () => {
       "const Router = require('@koa/router');\nlet r = new Router();",
     ]) expect(paths(`${made}\nr.get('/boats', list);\nr.post('/boats', add);`), made).toEqual(['GET /boats', 'POST /boats']);
   });
+  it('are found with types in the call, and with their options as prefix (Fastify)', () => {
+    expect(paths("import Fastify from 'fastify';\nconst r = Fastify();\nr.post<{ Body: Boat }>('/boats', { schema }, add);")).toEqual(['POST /boats']);
+    expect(graphOf({
+      's/i.ts': "import Fastify from 'fastify';\nimport boats from './boats';\nconst fastify = Fastify();\nfastify.register(boats, { prefix: '/boats' });",
+      's/boats.ts': "import type { FastifyInstance } from 'fastify';\nexport default async function (fastify: FastifyInstance) {\n  fastify.get('/:id', one);\n}",
+    }).nodes.map((n) => n.label)).toEqual(['/boats/:id']);
+  });
   it('do not turn other objects of the file into routers', () => {
     expect(paths(`${EXPRESS}const r = express.Router();\nconst c = new Cache();\nconst files = express.static('x');\naxios.get('/a', {});\nc.get('/b', x);\nfiles.get('/c', x);\nR.get('/d', x);\nr.get('/e', x);`)).toEqual(['GET /e']);
   });
@@ -246,4 +253,192 @@ export const { useGetMeQuery, useListBoatsInfiniteQuery, useLazyGetBoatQuery, us
     const edit = { id: '1', phase: 'end' as const, action: 'edit' as const, file: 'm/src/screens/Me/index.tsx', before: 'a', after: 'b', ok: true };
     expect(closeUpOf(graphOf(files), [edit])).toMatchObject({ changed: ['fe:m/src/app/me.tsx'], files: [] });
   });
+});
+
+describe('found by trying the common stacks', () => {
+  const P = 'export default function P() { return <h1>Hi</h1>; }';
+  const routesOf = (files: Record<string, string>) => graphOf(files).nodes.filter((n) => n.lane === 'be').map((n) => `${n.method} ${n.label}`).sort();
+
+  it('a project folder called app or pages is no router', () => {
+    const expo = { 'dev/app/package.json': deps('expo', 'expo-router'), 'dev/app/app/index.tsx': P, 'dev/app/src/login/Login.tsx': P, 'dev/app/src/components/app/Logo.tsx': P };
+    expect(screens(expo)).toEqual(['Home /']);
+    expect(screens({ 'mono/package.json': deps('expo-router'), 'mono/apps/phone/src/app/me.tsx': P })).toEqual(['Me /me']);
+    const next = { 'dev/pages/package.json': deps('next'), 'dev/pages/pages/index.tsx': P, 'dev/pages/src/Foo.tsx': P, 'dev/pages/pages/api/x.ts': 'export default function h() {}' };
+    expect(screens(next)).toEqual(['Home /']);
+    expect(routesOf(next)).toEqual(['ANY /api/x']);
+    expect(routesOf({ 'dev/app/package.json': deps('next'), 'dev/app/src/app/api/boats/route.ts': 'export async function GET() {}' })).toEqual(['GET /api/boats']);
+  });
+
+  it('a hook or helper next to the pages is no screen', () => {
+    expect(screens({ 'w/package.json': deps('react'), 'w/src/pages/Login.tsx': P, 'w/src/pages/login/useLogin.ts': 'export const useLogin = () => 1;', 'w/src/pages/login/util.js': 'export const a = 1;', 'w/src/pages/Old.js': P })).toEqual(['Login /Login', 'Old /Old']);
+  });
+
+  it('a path glued together with + goes to the route of the whole path', () => {
+    const api = `${EXPRESS}app.get('/boats', a);\napp.get('/boats/:id', a);\napp.delete('/boats/:id/photos', a);`;
+    const go = (body: string) => arrows({ 'api/s.js': api, 'web/package.json': deps('react'), 'web/src/pages/Boat.tsx': `export default function Boat() { ${body} }` });
+    expect(go("api.get('/boats/' + id);")).toEqual(['Boat -read-> GET /boats/:id']);
+    expect(go("api.delete('/boats/' + boat.id.toString() + '/photos', { a: 1 });")).toEqual(['Boat -write-> DELETE /boats/:id/photos']);
+    expect(go("fetch('/boats/' + encodeURIComponent(id), { method: 'GET' });")).toEqual(['Boat -read-> GET /boats/:id']);
+    expect(go("const url = '/boats/' + id;\napi.get(url);")).toEqual(['Boat -read-> GET /boats/:id']);
+    expect(go("axios({ url: '/boats/' + id, method: 'get' });")).toEqual(['Boat -read-> GET /boats/:id']);
+    for (const list of ["'/boats?q=' + q", "'/boats' + query", "'/boats'", "API + '/boats'"]) expect(go(`api.get(${list});`), list).toEqual(['Boat -read-> GET /boats']);
+  });
+
+  it('RTK Query: a path glued together with +', () => {
+    const src = "export const api = createApi({ endpoints: (b) => ({ one: b.query({ query: (id) => '/boats/' + id + '/log' }), del: b.mutation({ query: (id) => ({ url: 'boats/' + id, method: 'DELETE' }) }) }) });";
+    expect(extract(src, 'js').calls.map((c) => c.url.text!.replace(/\$\{\w*\}/g, '*'))).toEqual(['/boats/*/log', '/boats/*']);
+  });
+
+  it('a call on an axios instance needs no slash in front', () => {
+    const files = (body: string) => ({ 'api/s.js': `${EXPRESS}app.get('/boats', a);`, 'web/package.json': deps('react'), 'web/src/pages/Boats.tsx': `export default function Boats() { ${body} }` });
+    expect(arrows(files("api.get('boats');"))).toEqual(['Boats -read-> GET /boats']);
+    expect(arrows(files("cache.get('boats'); configService.get('boats'); redisClient.get('boats'); new FormData().get('boats');"))).toEqual([]);
+    // The first text here is a question, not an address.
+    expect(extract("api.post('code' in payload ? '/reset/code' : '/reset', payload);", 'js').calls).toEqual([]);
+  });
+
+  it('a name like toString does not stop the scan', () => {
+    expect(routesOf({ 'api/s.js': `${EXPRESS}app.use('/x', foo.toString());\napp.use('/y', bar.constructor);\napp.use('/w', __proto__);\napp.get('/z', a);` })).toEqual(['GET /z']);
+    expect(extract("const COL = { constructor: 'a', toString: 'b' };", 'js').constants).toMatchObject({ 'COL.toString': 'b' });
+  });
+});
+
+describe('prefixes of routers', () => {
+  const ROUTER = "import { Router } from 'express';\nconst router = Router();\n";
+  const nodes = (files: Record<string, string>) => graphOf(files).nodes.filter((n) => n.lane === 'be').map((n) => `${n.method} ${n.label}`).sort();
+
+  it('two routers in one file', () => {
+    expect(arrows({
+      's/index.js': `${EXPRESS}const users = express.Router();\nconst boats = express.Router();\nusers.get('/list', (q, r) => { pool.query('SELECT id FROM users'); });\nboats.get('/list', (q, r) => { pool.query('SELECT id FROM boats'); });\napp.use('/users', users);\napp.use('/boats', boats);`,
+    })).toEqual(['GET /boats/list -read-> boats', 'GET /users/list -read-> users']);
+  });
+
+  it('a router in a router, and routers from one index file', () => {
+    expect(nodes({
+      's/app.ts': "import express from 'express';\nimport routes from './routes';\nconst app = express();\napp.use('/api/v1', routes);",
+      's/routes/index.ts': `import users from './users';\nimport boats from './boats';\n${ROUTER}router.use('/users', auth, users);\nrouter.use(boats);\nexport default router;`,
+      's/routes/users.ts': `${ROUTER}router.get('/:id', a);\nexport default router;`,
+      's/routes/boats.ts': `${ROUTER}router.get('/boats', a);\nexport default router;`,
+    })).toEqual(['GET /api/v1/boats', 'GET /api/v1/users/:id']);
+    for (const index of ["export { default as userRoutes } from './users';\nexport { default as boatRoutes } from './boats';", "import userRoutes from './users';\nimport boatRoutes from './boats';\nexport { userRoutes, boatRoutes };"]) {
+      expect(nodes({
+        's/app.ts': "import express from 'express';\nimport { userRoutes, boatRoutes } from './routes';\nconst app = express();\napp.use('/users', userRoutes);\napp.use('/boats', boatRoutes);",
+        's/routes/index.ts': index,
+        's/routes/users.ts': `${ROUTER}router.get('/', a);\nexport default router;`,
+        's/routes/boats.ts': `${ROUTER}router.get('/', a);\nexport default router;`,
+      })).toEqual(['GET /boats', 'GET /users']);
+    }
+  });
+
+  it('routers that mount each other do not hang', () => {
+    expect(nodes({
+      's/a.ts': `import b from './b';\n${ROUTER}router.use('/b', b);\nrouter.get('/x', h);\nexport default router;`,
+      's/b.ts': `import a from './a';\n${ROUTER}router.use('/a', a);\nrouter.get('/y', h);\nexport default router;`,
+    })).toHaveLength(2);
+  });
+
+  it('FastAPI: routers in routers, brackets in the arguments, names with "as"', () => {
+    expect(nodes({
+      'a/main.py': "from fastapi import FastAPI, APIRouter\nfrom app.api import router as api_router\nlocal = APIRouter(dependencies=[Depends(get_db)], prefix='/local')\n@local.get('/x')\ndef x():\n    pass\napp = FastAPI()\napp.include_router(api_router, dependencies=[Depends(a)], prefix='/api')\napp.include_router(local)\n",
+      'a/app/api.py': "from fastapi import APIRouter\nfrom app.routers import users, boats\nrouter = APIRouter()\nrouter.include_router(users.router, prefix='/users')\nrouter.include_router(boats.router)\n@router.get('/ping')\ndef ping():\n    pass\n",
+      'a/app/routers/users.py': "router = APIRouter()\n@router.get('/{id}')\ndef one(id):\n    pass\n",
+      'a/app/routers/boats.py': "router = APIRouter(prefix='/boats')\n@router.get('/')\ndef all():\n    pass\n",
+    })).toEqual(['GET /api/boats', 'GET /api/ping', 'GET /api/users/:id', 'GET /local/x']);
+  });
+
+  it('Flask: blueprints, and a route for several methods', () => {
+    const files = {
+      'a/app.py': "from views.users import bp as users_bp\nfrom views.boats import boats\napp = Flask(__name__)\napp.register_blueprint(users_bp, url_prefix='/users')\napp.register_blueprint(boats, url_prefix='/v2/boats')\n@app.route('/login', methods=['GET', 'POST'])\ndef login():\n    pass\n@app.route(\n    '/out',\n    methods=['POST'],\n)\ndef out():\n    pass\n",
+      'a/views/users.py': "bp = Blueprint('users', __name__)\n@bp.route('/<int:id>')\ndef show(id):\n    pass\n",
+      'a/views/boats.py': "boats = Blueprint('boats', __name__, url_prefix='/boats')\n@boats.route('/')\ndef index():\n    pass\n",
+    };
+    expect(nodes(files)).toEqual(['ANY /login', 'GET /users/:id', 'GET /v2/boats', 'POST /out']);
+    expect(arrows({ ...files, 'web/package.json': deps('react'), 'web/src/pages/Login.tsx': "export default function Login() { api.post('/login', {}); }" })).toEqual(['Login -write-> ANY /login']);
+  });
+
+  it('Django: include, regex paths, class based views and viewsets', () => {
+    expect(arrows({
+      'a/proj/urls.py': "from django.urls import path, include\nurlpatterns = [\n  path('api/shop/', include('shop.urls')),\n  path('api/users/', include(('users.urls', 'users'))),\n]\n",
+      'a/shop/urls.py': "from . import views\nrouter = DefaultRouter()\nrouter.register(r'authors', views.AuthorViewSet)\nurlpatterns = [path('books/', views.BookList.as_view()), path('books/<int:pk>/', views.detail), path('', include(router.urls))]\n",
+      'a/shop/views.py': 'from .models import Book, Author\nclass BookList(ListAPIView):\n    def get(self, request):\n        return Book.objects.filter(a=1)\nclass AuthorViewSet(ModelViewSet):\n    queryset = Author.objects.all()\ndef detail(request, pk):\n    return Book.objects.get(pk=pk)\n',
+      'a/shop/models.py': 'class Book(models.Model):\n    t = models.CharField()\nclass Author(models.Model):\n    t = models.CharField()\n',
+      'a/users/urls.py': "from shop.models import Author\nurlpatterns = [re_path(r'^x/(?P<id>\\d+)/$', me)]\ndef me(request):\n    return Author.objects.get(a=1)\n",
+    })).toEqual(['ANY /api/shop/authors -read-> Author', 'ANY /api/shop/authors/:id -read-> Author', 'ANY /api/shop/books -read-> Book', 'ANY /api/shop/books/:id -read-> Book', 'ANY /api/users/x/:id -read-> Author']);
+  });
+});
+
+it('NestJS with TypeORM or Mongoose: what goes through an injected repository', () => {
+  const controller = "import { S } from './s';\n@Controller('users')\nexport class C {\n  constructor(private readonly s: S) {}\n  @Get()\n  all() {\n    return this.s.all();\n  }\n  @Post()\n  async add(@Body() dto: Dto) {\n    return this.s.add(dto);\n  }\n  @Get('ping')\n  ping() {\n    return this.s.ping();\n  }\n}\n";
+  const want = ['GET /users -read-> User', 'POST /users -write-> User'];
+  const service = (type: string, how: string) => `import { User } from './user';\n@Injectable()\nexport class S {\n  constructor(${how} private readonly repo: ${type}) {}\n  all() {\n    return this.repo.find();\n  }\n  async add(dto) {\n    return this.repo\n      .create(dto);\n  }\n  ping() {\n    return 1;\n  }\n}\n`;
+  const typeorm = { 'a/c.ts': controller, 'a/s.ts': service('Repository<User>', '@InjectRepository(User)'), 'a/user.ts': "@Entity()\nexport class User {\n  @Column()\n  name: string;\n}" };
+  expect(arrows(typeorm)).toEqual(want);
+  expect(graphOf(typeorm).nodes.find((n) => n.lane === 'db')?.columns).toEqual([{ name: 'name', type: 'string' }]);
+  expect(arrows({ ...typeorm, 'a/user.ts': "@Entity('people')\nexport class User {\n}" })).toEqual(want.map((w) => w.replace('User', 'people')));
+  expect(arrows({ 'a/c.ts': controller, 'a/s.ts': service('Model<UserDocument>', '@InjectModel(User.name)'), 'a/user.ts': "import { Schema } from '@nestjs/mongoose';\n@Schema({ timestamps: true })\nexport class User {\n}" })).toEqual(want);
+});
+
+it('Next.js route handlers that are exported under another name', () => {
+  const g = graphOf({ 'w/package.json': deps('next'), 'w/app/api/trpc/route.ts': 'const handler = () => prisma.boat.findMany();\nexport { handler as GET, handler as POST };', 'w/app/api/auth/[...nextauth]/route.ts': 'export const { GET, POST } = handlers;' });
+  expect(g.nodes.filter((n) => n.lane === 'be').map((n) => `${n.method} ${n.label}`).sort()).toEqual(['GET /api/auth/:id', 'GET /api/trpc', 'POST /api/auth/:id', 'POST /api/trpc']);
+  expect(g.edges).toHaveLength(2);
+});
+
+describe('addresses and nested routes', () => {
+  const page = (body = '') => `export default function P() { ${body}; return <h1>Hi</h1>; }`;
+
+  it('a template in a template is read to its end', () => {
+    const go = (body: string) => arrows({ 'api/s.js': `${EXPRESS}app.get('/boats', a);\napp.get('/boats/:id', a);\napp.get('/boats/:id/log', a);`, 'web/package.json': deps('react'), 'web/src/pages/Boat.tsx': page(body) });
+    expect(go("fetch(`/boats${q ? `?q=${q}` : ''}`)")).toEqual(['Boat -read-> GET /boats']);
+    expect(go('api.get(`/boats/${ids.map((i) => `${i}`).join()}/log`)')).toEqual(['Boat -read-> GET /boats/:id/log']);
+    expect(go('api.get(`/boats/${pick({ id })}?a=${b}`)')).toEqual(['Boat -read-> GET /boats/:id']);
+  });
+
+  it('a link glued together with + leads to the page of the whole path', () => {
+    const app = (body: string) => ({ 'm/package.json': deps('expo-router'), 'm/app/index.tsx': page(body), 'm/app/boats/index.tsx': page(), 'm/app/boats/[id].tsx': page() });
+    for (const body of ["router.push('/boats/' + id)", "router.push({ pathname: '/boats/' + id })", "x = <Link href={'/boats/' + id} />"]) expect(arrows(app(body)), body).toEqual(['Home -read-> Boats detail']);
+    expect(arrows(app("router.push('/boats')"))).toEqual(['Home -read-> Boats']);
+  });
+
+  const files = { 'w/package.json': deps('react'), 'w/src/Home.tsx': page("nav('/admin/users')").replace('P() {', 'P() { const nav = useNavigate();'), 'w/src/Shell.tsx': page(), 'w/src/Stats.tsx': page("navigate('/')"), 'w/src/Users.tsx': page("navigate('/admin')") };
+  const imports = "import Home from './Home';\nimport Shell from './Shell';\nimport Stats from './Stats';\nimport Users from './Users';\n";
+  // Under /admin one sees the index page, in its shell.
+  const want = { screens: ['Home /', 'Shell /admin', 'Stats /admin', 'Users /admin/users'], arrows: ['Home -read-> Users', 'Stats -read-> Home', 'Users -read-> Stats'] };
+
+  it('React Router: nested <Route>', () => {
+    const app = { ...files, 'w/src/App.tsx': `${imports}export default () => <Routes><Route path="/admin" element={<Shell/>}><Route index element={<Stats/>}/><Route path="users" element={<Users a={1 > 2}/>}/></Route><Route path="/" element={<Home/>}/></Routes>;` };
+    expect({ screens: screens(app), arrows: arrows(app) }).toEqual(want);
+  });
+
+  it('React Router: nested objects', () => {
+    const app = { ...files, 'w/src/router.tsx': `${imports}export const router = createBrowserRouter([{ path: '/admin', element: <Shell/>, children: [{ index: true, element: <Stats/> }, { path: 'users', element: <Users/> }] }, { path: '/', element: <Home/> }]);` };
+    expect({ screens: screens(app), arrows: arrows(app) }).toEqual(want);
+  });
+
+  it('go_router: routes in routes, and names', () => {
+    const widget = (name: string, body = '') => `class ${name} extends StatelessWidget {\n  Widget build(BuildContext context) {\n    ${body}\n  }\n}`;
+    const app = {
+      'f/lib/router.dart': "final r = GoRouter(routes: [GoRoute(path: '/', builder: (context, state) => const APage(), routes: [GoRoute(path: 'b/:id', name: 'bee', builder: (c, s) => BPage(id: 1)), GoRoute(path: 'c', builder: (c, s) => CPage())])]);",
+      'f/lib/a_page.dart': widget('APage', "context.push('/b/' + id);"), 'f/lib/b_page.dart': widget('BPage', "context.go('/c');"), 'f/lib/c_page.dart': widget('CPage', "context.goNamed('bee');"),
+    };
+    expect(screens(app)).toEqual(['A /', 'B /b/:id', 'C /c']);
+    expect(arrows(app)).toEqual(['A -read-> B', 'B -read-> C', 'C -read-> B']);
+  });
+
+  it('Flutter: a file upload is a call', () => {
+    expect(extract("class Api {\n  send() async {\n    final r = http.MultipartRequest('POST', Uri.parse('$base/upload/' + id));\n  }\n}", 'dart').calls.map((c) => [c.method, c.url.text])).toEqual([['POST', '$base/upload/${x}']]);
+  });
+});
+
+it('Prisma under another name, but only for models of the schema', () => {
+  expect(arrows({
+    'w/package.json': deps('next'), 'w/schema.prisma': 'model Boat {\n id Int @id\n}\nmodel CrewMember {\n id Int\n}',
+    'w/app/api/x/route.ts': "import { db } from '@/lib/db';\nexport async function GET() { return db.boat.findMany(); }\nexport async function POST() { await db.$transaction(async (tx) => { await tx.crewMember.create({}); }); await db.settings.update({}); }",
+  })).toEqual(['GET /api/x -read-> Boat', 'POST /api/x -write-> CrewMember']);
+});
+
+it('tags that never end take no time', () => {
+  const start = performance.now();
+  extract('<Route path="a" '.repeat(20_000), 'js');
+  expect(performance.now() - start).toBeLessThan(4000); // about 0.3 s; it was 8 s when every tag was searched to the end of the file
 });

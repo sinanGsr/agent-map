@@ -47,6 +47,33 @@ describe('session files of Claude Code', () => {
     expect(store.sets[0].endedAt).not.toBeNull();
   });
 
+  it('does not take a command that Claude Code answers itself for work', () => {
+    const typed = (n: number, name: string) => user(n, `<command-name>/${name}</command-name><command-message>${name}</command-message><command-args></command-args>`);
+    const store = read(
+      user(0, 'Go'), end(1),
+      typed(2, 'model'), user(3, '<local-command-stdout>Set model</local-command-stdout>'),
+      typed(4, 'usage'), { type: 'system', subtype: 'local_command', timestamp: at(5), content: '<local-command-stdout></local-command-stdout>' },
+      user(6, '<bash-input>ls</bash-input>'), user(7, '<bash-stdout>a.ts</bash-stdout><bash-stderr></bash-stderr>'),
+    );
+    expect(store.sets.map((s) => s.label)).toEqual(['Go']);
+    expect(store.running(Date.parse(at(8)))).toBeUndefined();
+  });
+
+  it('keeps commands that Claude works on, by the name the user typed', () => {
+    const store = read(
+      user(0, '<command-message>fix</command-message><command-name>/fix</command-name><command-args>login</command-args>'), user(1, 'the text of the command', { isMeta: true }),
+      call(2, 'a', 'Read', { file_path: '/app/a.ts' }), answer(3, 'a'), end(4),
+      user(5, '<bash-input>npm test</bash-input><bash-stdout>1 failed</bash-stdout><bash-stderr></bash-stderr>'), call(6, 'b', 'Read', { file_path: '/app/b.ts' }), answer(7, 'b'),
+    );
+    expect(store.sets.map((s) => [s.label, s.steps.length])).toEqual([['/fix login', 1], ['! npm test', 1]]);
+  });
+
+  it('is at work again when a background agent wakes Claude after its answer', () => {
+    const lines = [user(0, 'Go'), end(1), user(2, '<task-notification>done</task-notification>'), call(3, 'a', 'Bash', { command: 'sed' })];
+    expect(read(...lines).running(Date.parse(at(4)))?.label).toBe('Go');
+    expect(read(...lines, answer(4, 'a'), end(5)).running(Date.parse(at(6)))).toBeUndefined();
+  });
+
   it('survives cut and unknown lines', () => {
     expect(read('ser","message":{}}', '', 'null', '[]', { type: 'user' }, { type: 'new-thing', timestamp: at(0), message: {} }).sets).toEqual([]);
   });

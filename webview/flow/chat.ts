@@ -24,6 +24,9 @@ export interface ChatHost {
   open(file: string): void;
   /** Show the change of a file that waits for keep or discard. */
   review(id: string): void;
+  /** Screens a file may affect, and the way to see which. */
+  reach(file: string): number;
+  showReach(file: string): void;
   saved: ChatSaved;
   save(state: ChatSaved): void;
 }
@@ -37,6 +40,8 @@ export interface Chat {
   onMessage(msg: ChatToWebview): void;
   /** The change on show in the place of the map; null: the map itself. */
   showing(id: string | null): void;
+  /** The map was read again: what a file reaches may be different. */
+  newGraph(): void;
 }
 
 const KEY_STEP = 24;
@@ -52,7 +57,7 @@ export function createChat(host: ChatHost): Chat {
   const announce = (text: string) => void (spoken.textContent = text);
   /** Files Claude changed that wait for keep or discard. */
   let pending: ChangedFile[] = [];
-  const changes = createChanges({ post: host.post, review: host.review, announce, focusLost: () => composer.focus() });
+  const changes = createChanges({ post: host.post, review: host.review, reach: host.reach, showReach: host.showReach, announce, focusLost: () => composer.focus() });
   /** The agents Claude started. */
   let team: ChatAgent[] = [];
   const agents = createAgents(announce);
@@ -203,6 +208,7 @@ export function createChat(host: ChatHost): Chat {
     opener,
     drop,
     showing: changes.shown,
+    newGraph: changes.redraw,
     onMessage(msg) {
       switch (msg.type) {
         case 'chat':
