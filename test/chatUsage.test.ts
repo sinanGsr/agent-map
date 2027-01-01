@@ -6,7 +6,7 @@ import { usageBars } from '../webview/flow/chatUsage';
 const now = Date.parse('2027-01-01T16:00:00Z');
 const later = now + 3600_000;
 
-describe('what is left of the plan', () => {
+describe('how much of the plan is used', () => {
   // Both as Claude Code 2.1.358 sends them: one counts to 100, the other to 1.
   it('reads the answer and the event alike', () => {
     const want = { fiveHour: { used: 11, resetsAt: 1798828200000 }, week: { used: 42, resetsAt: 1799049600000 } };
@@ -22,10 +22,10 @@ describe('what is left of the plan', () => {
     expect(usageBars({}, now)).toEqual([]);
   });
 
-  it('shows what is left, and the week only when that gets short', () => {
-    const bars = (five: number, week: number) => usageBars({ fiveHour: { used: five, resetsAt: later }, week: { used: week, resetsAt: later } }, now).map((b) => [b.name, b.left, b.level]);
-    expect(bars(11, 42)).toEqual([['5h', 89, '']]);
-    expect(bars(80, 95)).toEqual([['5h', 20, 'low'], ['Week', 5, 'out']]);
+  it('shows what is used, and the week only when that is nearly all', () => {
+    const bars = (five: number, week: number) => usageBars({ fiveHour: { used: five, resetsAt: later }, week: { used: week, resetsAt: later } }, now).map((b) => [b.name, b.used, b.level]);
+    expect(bars(11, 42)).toEqual([['5h', 11, '']]);
+    expect(bars(80, 95)).toEqual([['5h', 80, 'high'], ['Week', 95, 'full']]);
     expect(usageBars({ week: { used: 1, resetsAt: later } }, now)).toHaveLength(1);
   });
 

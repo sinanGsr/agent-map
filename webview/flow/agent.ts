@@ -26,6 +26,8 @@ export interface AgentHost {
   /** Draw only these edits and what they are connected to; null: the normal map again. True: it was drawn anew. */
   closeUp(work: MapStep[] | null): boolean;
   closeUpOn(): boolean;
+  /** Card of a file that has one only in the close-up. */
+  fileCard(file: string): string | undefined;
   /** Leave the replay: something new is happening. */
   live(): void;
   follow: boolean;
@@ -347,7 +349,9 @@ export function createAgent(host: AgentHost) {
 
   function targetFor(s: MapStep): AgentTarget {
     const g = host.graph();
-    return g && s.file ? targetOf(g, s) : { nodes: [] };
+    if (!g || !s.file) return { nodes: [] };
+    const own = host.fileCard(s.file);
+    return own ? { nodes: [own] } : targetOf(g, s);
   }
 
   /** Remember the screens as they are now, to see later what is new on them. */
@@ -533,7 +537,7 @@ export function createAgent(host: AgentHost) {
 
   function aimAgain(): void {
     // Also when it was nowhere before: a new table gets its card with this scan.
-    if (step!.file) target = targetOf(host.graph()!, step!);
+    if (step!.file) target = targetFor(step!);
     const t = target.nodes.length ? target : lastTarget;
     const { item, piece } = t;
     const now = item === undefined ? undefined : host.nodeOf(t.nodes[0])?.wire?.[item];
@@ -541,7 +545,7 @@ export function createAgent(host: AgentHost) {
     place = placeOf(now && now.kind === piece?.kind && now.label === piece.label ? t : { nodes: t.nodes });
     // Thinking has no place, and the card of the last edit may be new.
     if (place || !work || !host.closeUpOn()) return;
-    lastTarget = target = targetOf(host.graph()!, work);
+    lastTarget = target = targetFor(work);
     place = placeOf(target);
   }
 

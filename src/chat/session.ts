@@ -17,6 +17,10 @@ export interface SessionOptions {
   /** '' = not passed, the user's settings decide. */
   model?: string;
   effort?: string;
+  /** More instructions for Claude, after its own. Only what the user has switched on. */
+  rules?: string;
+  /** This Claude Code keeps the instructions of a conversation as they were at its start, unless told otherwise. */
+  keepsRules?: boolean;
   /** Session id of the conversation to continue. */
   resume?: string;
   onLine(line: string): void;
@@ -29,7 +33,7 @@ export interface SessionOptions {
 /** Our mode names -> Claude Code's. 'settings' is missing on purpose: no flag, the user's settings decide. */
 const CLI_MODE: Record<Exclude<ChatMode, 'settings'>, string> = { ask: 'default', acceptEdits: 'acceptEdits', plan: 'plan', auto: 'auto' };
 
-export function chatArgs(o: Pick<SessionOptions, 'dirs' | 'mode' | 'model' | 'effort' | 'resume' | 'extraArgs'>): string[] {
+export function chatArgs(o: Pick<SessionOptions, 'dirs' | 'mode' | 'model' | 'effort' | 'rules' | 'keepsRules' | 'resume' | 'extraArgs'>): string[] {
   const mode = o.mode === 'settings' ? undefined : CLI_MODE[o.mode];
   return [
     '--print',
@@ -41,6 +45,7 @@ export function chatArgs(o: Pick<SessionOptions, 'dirs' | 'mode' | 'model' | 'ef
     ...(mode ? ['--permission-mode', mode] : []),
     ...(o.model ? ['--model', o.model] : []),
     ...(o.effort ? ['--effort', o.effort] : []),
+    ...(o.rules ? ['--append-system-prompt', o.rules, ...(o.keepsRules ? ['--system-prompt-snapshot', 'off'] : [])] : []),
     ...(o.resume ? ['--resume', o.resume] : []),
     ...o.dirs.slice(1).flatMap((d) => ['--add-dir', d]),
     ...(o.extraArgs ?? []),

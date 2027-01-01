@@ -89,7 +89,7 @@ A click on a changed card on the map shows its change as well, until you keep or
 
 Drag the left edge of the chat to make it wider or narrower; double-click it for the normal width. **Following AI agent** (bottom right of the map) turns the moving map on and off.
 
-**Does this cost extra tokens?** Your messages use your Claude plan as always. The cursor, the popups and the menus are made on your computer and use none.
+**Does this cost extra tokens?** Your messages use your Claude plan as always. The cursor, the popups and the menus are made on your computer and use none. **Use ponytail** adds about 900 tokens of rules to the conversation, so that Claude writes less: worth it for bigger tasks, not for one-line changes.
 
 ## Read the map
 - **Top to bottom:** database, backend, screens. Arrows point the way data moves: down is read, up is written.

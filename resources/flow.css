@@ -130,7 +130,7 @@ body.vscode-light { --screen: #fff; }
 .m { flex: none; font: 600 9.5px var(--vscode-font-family); font-style: normal; padding: 3px 5px; border-radius: 4px; min-width: 38px; text-align: center;
   background: color-mix(in srgb, var(--be) 24%, transparent); }
 .m.GET, .m.ANY { background: color-mix(in srgb, var(--fe) 24%, transparent); }
-.m.CRON, .m.ON, .m.EXT { background: color-mix(in srgb, var(--fg) 14%, transparent); }
+.m.CRON, .m.ON, .m.EXT, .m.FILE { background: color-mix(in srgb, var(--fg) 14%, transparent); }
 
 /* a table: a cylinder with its columns */
 .card.table { display: flex; flex-direction: column; justify-content: center; padding: 22px 12px 8px; border-radius: 79px / 11px; background: color-mix(in srgb, var(--db) 13%, var(--surface)); }

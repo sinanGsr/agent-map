@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.12
+- **Use ponytail:** a switch in the text box. When it is on, Claude works by the rules of [Ponytail](https://github.com/DietrichGebert/ponytail): the smallest change that does the job, nothing nobody asked for. That can save tokens on bigger tasks. Only the rules are used: nothing is installed and no setting is changed. Off until you switch it on
+- **The plan usage is a tiny bar now, and fills up:** it shows how much of the 5-hour limit is used instead of what is left. It turns orange at 75% and red at 90%; point at it to see when the limit starts again
+
+## 0.0.11
+- **The close-up now opens for every file:** when Claude changed a file that is no screen, route or table (a settings file, a test, a helper many screens share), the whole map stayed. Now that file is drawn with the change in it, connected to the screens and routes that use it
+
 ## 0.0.10
 - **Several agents, several cursors:** when Claude starts agents for parts of the work, each gets a cursor of its own on the map, with its name and color. A list above the text box shows who is working, on what, and who is done
 - Agents that go on in the background count as work: the map, "Working…" and the list of changes wait until the last one is done

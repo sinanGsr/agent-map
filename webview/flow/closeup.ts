@@ -1,6 +1,6 @@
 // The close-up: while Claude changes code, the map shows only what is being changed and what that is
 // connected to, large. This decides which cards those are. Pure, unit-tested: edits + graph in, node ids out.
-import type { FlowGraph, Lane } from '../../src/shared/flow';
+import type { FlowEdge, FlowGraph, FlowNode, Lane } from '../../src/shared/flow';
 import type { MapStep } from './agentQueue';
 import { targetOf } from './agentTarget';
 
@@ -13,6 +13,10 @@ export interface CloseUp {
   edits: Map<string, MapStep>;
   /** Connected nodes that were left out, to keep it readable. */
   more: number;
+  /** Cards that only exist here: changed files the map has no card for, or too many. Their ids are in `ids` too. */
+  files: FlowNode[];
+  /** What is drawn of them: a route or screen -> the file it runs code from. */
+  uses: FlowEdge[];
 }
 
 /** Per lane. More cards than this and they are too small to read. */
@@ -25,10 +29,9 @@ const MAX_BESIDE = 2;
 /** An edit that could be about more nodes than this says nothing about any of them. */
 const MAX_UNSURE = 3;
 
-/** `work`: the edits of this prompt, oldest first, one entry per step id. null: none of it is on the map. */
+/** `work`: the edits of this prompt, oldest first, one entry per step id. null: nothing was changed. */
 export function closeUpOf(graph: FlowGraph, work: MapStep[]): CloseUp | null {
-  const links = linksOf(graph);
-  const story = resolve(graph, links, work.filter((s) => (s.action === 'edit' || s.action === 'create') && s.ok !== false));
+  const { links, files, story } = withFiles(graph, linksOf(graph), work.filter((s) => (s.action === 'edit' || s.action === 'create') && s.ok !== false && !!s.file));
   const newest = story[story.length - 1];
   if (!newest) return null;
 
@@ -44,11 +47,14 @@ export function closeUpOf(graph: FlowGraph, work: MapStep[]): CloseUp | null {
   const { connected, more } = connect(links, all, kept, current, Math.min(2, extra));
   const drawn = new Set([...kept, ...connected]);
   const changed = [...kept].sort((a, b) => all.get(a)!.first - all.get(b)!.first);
+  const shown = files.filter((n) => drawn.has(n.id));
   return {
-    ids: graph.nodes.filter((n) => drawn.has(n.id)).map((n) => n.id),
+    ids: [...graph.nodes, ...shown].filter((n) => drawn.has(n.id)).map((n) => n.id),
     changed,
     edits: new Map(changed.map((id) => [id, all.get(id)!.step])),
     more,
+    files: shown,
+    uses: shown.flatMap((n) => [...nearOf(links, n.id)].filter((id) => drawn.has(id)).map((from): FlowEdge => ({ from, to: n.id, kind: 'call', op: 'read', source: 'code', file: '', line: 0, why: 'uses this file' }))),
   };
 }
 
@@ -134,7 +140,7 @@ function answerFor(graph: FlowGraph, links: Links, step: MapStep): Answer {
   return answer;
 }
 
-/** Edits that are on no card, or could be on too many, are left out. */
+/** Edits that are on no card, or could be on too many, have no nodes. */
 function resolve(graph: FlowGraph, links: Links, edits: MapStep[]): Resolved[] {
   const found = edits.map((step) => {
     const { nodes, certain } = answerFor(graph, links, step);
@@ -156,7 +162,35 @@ function resolve(graph: FlowGraph, links: Links, edits: MapStep[]): Resolved[] {
     if (f.nodes.length > MAX_UNSURE) f.nodes = [];
     believe(f.nodes);
   }
-  return found.filter((f) => f.nodes.length);
+  return found;
+}
+
+// ---------- files without a card ----------
+
+const fileId = (file: string) => `be:file ${file}`;
+
+/**
+ * A settings file, a test, or a helper that half of the app uses: no card stands for it, but it is what Claude
+ * is changing, so it gets one of its own. Not when another edit told which card the file belongs to.
+ */
+function withFiles(graph: FlowGraph, known: Links, edits: MapStep[]): { links: Links; files: FlowNode[]; story: Resolved[] } {
+  const found = resolve(graph, known, edits);
+  const placed = new Set(found.filter((f) => f.nodes.length).map((f) => f.step.file!));
+  const lost = [...new Set(found.map((f) => f.step.file!))].filter((file) => !placed.has(file));
+  // `known` is kept for the next time: what is added here must not stay in it.
+  const links = lost.length ? { ...known, lane: new Map(known.lane), near: new Map(known.near) } : known;
+  const files = lost.map((file): FlowNode => {
+    const id = fileId(file);
+    const path = file.split('/');
+    const users = [...(known.inFile.get(file) ?? []), ...(graph.owners[file] ?? []).map((i) => graph.ownerIds[i])].filter((n) => known.lane.has(n));
+    links.lane.set(id, 'be');
+    links.near.set(id, new Set(users));
+    for (const n of users) links.near.set(n, new Set([...nearOf(links, n), id]));
+    return { id, lane: 'be', kind: 'file', label: path.at(-1)!, sub: path.slice(1, -1).join('/'), group: path.slice(-3, -1).join('/'), file, line: 1 };
+  });
+  const own = new Set(lost);
+  const story = found.map((f) => (own.has(f.step.file!) ? { ...f, nodes: [fileId(f.step.file!)] } : f)).filter((f) => f.nodes.length);
+  return { links, files, story };
 }
 
 // ---------- what fits ----------

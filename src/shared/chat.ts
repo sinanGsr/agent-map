@@ -125,6 +125,8 @@ export interface ChatStatus {
   /** Chosen here. '' = the user's Claude Code settings decide. */
   model: string;
   effort: string;
+  /** Claude works by the rules of Ponytail: the smallest change that does the job. */
+  ponytail: boolean;
   /** What Claude Code really uses, once it runs: full model id and effort level. */
   applied?: { model?: string; effort?: string };
   /** How full the conversation is, in percent. */
@@ -221,6 +223,8 @@ export type ChatFromWebview =
   | { type: 'chatMode'; mode: ChatMode }
   | { type: 'chatModel'; model: string }
   | { type: 'chatEffort'; effort: string }
+  /** From the next message on, also in a conversation that has begun. */
+  | { type: 'chatPonytail'; on: boolean }
   /** A menu that needs the models or commands was opened. */
   | { type: 'chatInfo'; /** Only if the user has agreed to Claude Code in this project before: no dialog. */ quiet?: boolean }
   | { type: 'chatPast' }

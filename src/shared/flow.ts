@@ -11,7 +11,8 @@ export type NodeKind =
   | 'job' // BE: runs by itself (schedule, database trigger)
   | 'missing' // BE: the frontend calls it, but no code for it was found
   | 'external' // BE: a third-party API
-  | 'screen'; // FE: a page or screen
+  | 'screen' // FE: a page or screen
+  | 'file'; // Never from the analyzer: a changed file without a card, drawn in the close-up only
 
 /** One visible piece of a screen, for the small preview on its card. */
 export interface WireItem {

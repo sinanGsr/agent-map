@@ -47,10 +47,10 @@ export function closeBody(n: FlowNode, edit: MapStep): Child[] {
     const list = columns.length > 0 && h('ul', {}, ...columns.map(columnRow), more > 0 && h('li', { class: 'more' }, `+${more} more`));
     return [h('b', {}, n.label), list, excerpt];
   }
-  const method = n.method ?? 'EXT';
+  const method = n.kind === 'file' ? 'FILE' : (n.method ?? 'EXT');
   return [
     h('span', { class: 'route' }, h('em', { class: `m ${method}` }, method), h('b', {}, n.label)),
-    h('span', { class: 'where' }, h('span', { class: 'file' }, (edit.file ?? n.file).split('/').pop()), ...counts(edit)),
+    h('span', { class: 'where' }, h('span', { class: 'file' }, n.kind === 'file' ? n.sub : (edit.file ?? n.file).split('/').pop()), ...counts(edit)),
     excerpt,
   ];
 }

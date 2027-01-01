@@ -31,6 +31,7 @@ vi.mock('vscode', () => ({
   window: { onDidChangeActiveTextEditor: () => ({ dispose() {} }), onDidChangeTextEditorSelection: () => ({ dispose() {} }), showWarningMessage: async (_: string, o: { detail: string }) => (fake.asked.push(o.detail), fake.answer),
     showInformationMessage: (text: string) => (fake.info.push(text), new Promise((done) => (fake.undo = () => done('Undo')))) },
 }));
+vi.mock('../src/sources/claudeCli', async (real) => ({ ...(await real<object>()), knowsOption: async () => true }));
 vi.mock('../src/sources/hooks/installHooks', () => ({ hooksIn: async () => (fake.hooked ? 'x' : undefined) }));
 // Real Git is tested in commandFiles.test.ts; here the clock is a fake one.
 vi.mock('../src/chat/commandFiles', () => ({ Baseline: { take: async () => ({ touched: async (spans: any[]) => ((fake.spans = spans), fake.touched) }) } }));
@@ -246,6 +247,26 @@ describe('ChatService', () => {
     s.feed(result);
     await t.send('y');
     expect(fake.sessions[1].o).toMatchObject({ mode: 'settings', resume: 's1' });
+  });
+
+  it('uses Ponytail from the next message on, in the same conversation, and remembers the choice', async () => {
+    const t = setup();
+    await t.send('x');
+    fake.sessions[0].feed(init);
+    expect(fake.sessions[0].o.rules).toBeUndefined();
+    t.chat.handle({ type: 'chatPonytail', on: true });
+    expect(t.status().ponytail).toBe(true);
+    await t.send('while it works');
+    expect(fake.sessions).toHaveLength(1); // the running work is not cut off
+    fake.sessions[0].feed(result, result);
+    await t.send('y');
+    expect(fake.sessions[1].o).toMatchObject({ rules: expect.stringContaining('smallest complete change'), keepsRules: true, resume: 's1' });
+    fake.sessions[1].feed(init, result);
+    expect(setup(t.store).status().ponytail).toBe(true);
+    t.chat.handle({ type: 'chatPonytail', on: false });
+    await t.send('z');
+    expect(fake.sessions[2].o.rules).toBeUndefined();
+    expect(fake.sessions[2].o.resume).toBe('s1');
   });
 
   it('offers what Claude Code reports, and applies model and effort live', async () => {

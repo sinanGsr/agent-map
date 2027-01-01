@@ -26,7 +26,7 @@ export interface Composer {
 }
 
 export function createComposer(host: ComposerHost, draft: string): Composer {
-  let status: ChatStatus = { busy: false, mode: 'auto', model: '', effort: '' };
+  let status: ChatStatus = { busy: false, mode: 'auto', model: '', effort: '', ponytail: false };
   let info: ChatInfo | null = null;
   let past: ChatPast[] | null = null;
   let images: ChatImage[] = [];
@@ -243,6 +243,8 @@ export function createComposer(host: ComposerHost, draft: string): Composer {
   mentionEditor.hidden = true;
 
   const usage = createUsage();
+  const ponytail = h('button', { type: 'button', class: 'c-switch', role: 'switch', onclick: () => host.post({ type: 'chatPonytail', on: !status.ponytail }) }, h('i'), 'Use ponytail');
+  ponytail.title = 'Claude aims for the smallest change that does the job. That can save tokens on bigger tasks; small ones may use a few more. Applies from your next message, best at the start of a chat.\nRules: Ponytail by Dietrich Gebert';
   const meter = h('span', { class: 'c-meter', role: 'img' });
 
   // ---------- frame ----------
@@ -252,7 +254,8 @@ export function createComposer(host: ComposerHost, draft: string): Composer {
     host.post({ type: 'chatStop' });
     text.focus(); // the button goes away
   } }, icon('stop'));
-  const box = h('div', { class: 'c-box' }, suggest.el, chips, text, note, usage.el,
+  const box = h('div', { class: 'c-box' }, suggest.el, chips, text, note,
+    h('div', { class: 'c-tools c-plan' }, ponytail, h('span', { class: 'c-gap' }), usage.el),
     h('div', { class: 'c-tools' }, attach.el, commands, mentionEditor, h('span', { class: 'c-gap' }), meter),
     h('div', { class: 'c-tools' }, mode.el, model.el, effort.el, h('span', { class: 'c-gap' }), stop, send));
   // The whole box looks like the text field, so a click anywhere in it starts typing.
@@ -282,6 +285,7 @@ export function createComposer(host: ComposerHost, draft: string): Composer {
     effort.el.hidden = !effortNameEl.textContent;
     effort.button.title = 'Effort';
     effort.button.setAttribute('aria-label', `Effort: ${effortNameEl.textContent}`);
+    ponytail.setAttribute('aria-checked', String(status.ponytail));
     const c = status.context;
     meter.hidden = c === undefined;
     meter.title = `${c ?? 0}% of the context is used. /compact makes room.`;

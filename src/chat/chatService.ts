@@ -11,7 +11,7 @@ import type { FlowService } from '../flowService';
 import { toProjectRelative } from '../model/events';
 import { isExcluded } from '../model/exclude';
 import type { ChatFromWebview, ChatImage, ChatInfo, ChatItem, ChatMode, ChatStatus, ChatToWebview, ChatUsage } from '../shared/chat';
-import { claudeIdentity, findClaude } from '../sources/claudeCli';
+import { claudeIdentity, findClaude, knowsOption } from '../sources/claudeCli';
 import { hooksIn } from '../sources/hooks/installHooks';
 import { Changes, stateOf, TEXT_MAX, TOO_LARGE, UNREADABLE, type ChangeHost, type FileState } from './changes';
 import { Baseline } from './commandFiles';
@@ -19,8 +19,9 @@ import { CommandSteps, type Command } from './commandSteps';
 import { EditorLink, realPath } from './editorLink';
 import { loadChat, pastChats } from './history';
 import { parseApplied, parseContext, parseInfo, parseUsage } from './info';
+import { PONYTAIL } from './ponytail';
 import { Protocol, type ProtocolEvent } from './protocol';
-import { ChatSession } from './session';
+import { ChatSession, type SessionOptions } from './session';
 import type { ToolEnv } from './toolFacts';
 
 /** Tools that can change any file without saying which. */
@@ -41,6 +42,7 @@ const CONFIRMED_KEY = 'agentMap.chat.confirmedFolders2';
 const MODE_KEY = 'agentMap.chat.mode';
 const MODEL_KEY = 'agentMap.chat.model';
 const EFFORT_KEY = 'agentMap.chat.effort';
+const PONYTAIL_KEY = 'agentMap.chat.ponytail';
 /** Models and commands of last time, so the menus are filled before Claude Code has started. */
 const INFO_KEY = 'agentMap.chat.info';
 const APPLIED_KEY = 'agentMap.chat.applied';
@@ -66,6 +68,7 @@ export class ChatService implements vscode.Disposable {
   private mode: ChatMode;
   private model: string;
   private effort: string;
+  private ponytail: boolean;
   private info: ChatInfo | null;
   private applied: ChatStatus['applied'];
   private context: number | undefined;
@@ -130,6 +133,7 @@ export class ChatService implements vscode.Disposable {
     this.mode = state.get<ChatMode>(MODE_KEY, 'auto');
     this.model = state.get(MODEL_KEY, '');
     this.effort = state.get(EFFORT_KEY, '');
+    this.ponytail = state.get(PONYTAIL_KEY, false);
     const same = state.get(ASKED_KEY) === claudeIdentity();
     this.info = same ? state.get<ChatInfo | null>(INFO_KEY, null) : null;
     this.applied = same ? state.get<ChatStatus['applied']>(APPLIED_KEY) : undefined;
@@ -169,6 +173,11 @@ export class ChatService implements vscode.Disposable {
         break;
       case 'chatEffort':
         this.setEffort(msg.effort);
+        break;
+      case 'chatPonytail':
+        this.ponytail = msg.on;
+        void this.state.update(PONYTAIL_KEY, msg.on);
+        this.postStatus();
         break;
       case 'chatInfo': {
         const chat = this.chats;
@@ -250,11 +259,13 @@ export class ChatService implements vscode.Disposable {
     if (!this.protocol.busy || !this.session) {
       const hooked = !!(await hooksIn(this.flow.agent.folder.uri));
       await this.flow.agent.chooseSource(); // the settings file may have been edited by hand: both must see the same
+      const { ponytail } = this;
+      const keepsRules = ponytail && (await knowsOption('--system-prompt-snapshot'));
       if (chat !== this.chats) return false; // "New chat" in the meantime
-      // Hooks and folders are read when Claude Code starts, so a change of them needs a new process.
-      const launch = JSON.stringify([dirs, hooked]);
+      // Hooks, folders and rules are read when Claude Code starts, so a change of them needs a new process.
+      const launch = JSON.stringify([dirs, hooked, ponytail]);
       if (this.session && (this.launched !== launch || this.restartWhenIdle)) this.endSession();
-      if (!this.session) this.start(dirs, hooked, launch);
+      if (!this.session) this.start(dirs, hooked, launch, ponytail ? { rules: PONYTAIL, keepsRules } : {});
     }
     return true;
   }
@@ -396,7 +407,7 @@ export class ChatService implements vscode.Disposable {
 
   // --- the process ---
 
-  private start(dirs: string[], hooked: boolean, launch: string): void {
+  private start(dirs: string[], hooked: boolean, launch: string, rules: Pick<SessionOptions, 'rules' | 'keepsRules'>): void {
     this.launched = launch;
     this.hooked = hooked;
     this.confirmedId = false;
@@ -409,6 +420,7 @@ export class ChatService implements vscode.Disposable {
       mode: this.mode,
       model: this.model,
       effort: this.effort,
+      ...rules,
       resume: this.resumeId,
       onLine: (line) => {
         this.apply(this.protocol.line(line));
@@ -709,7 +721,7 @@ export class ChatService implements vscode.Disposable {
   // --- to the webview ---
 
   private status(): ChatStatus {
-    return { busy: this.protocol.busy, mode: this.mode, model: this.model, effort: this.effort, applied: this.applied, context: this.context };
+    return { busy: this.protocol.busy, mode: this.mode, model: this.model, effort: this.effort, ponytail: this.ponytail, applied: this.applied, context: this.context };
   }
 
   private postStatus(): void {

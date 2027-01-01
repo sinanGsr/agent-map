@@ -187,6 +187,7 @@ const agent = createAgent({
   setCamera: (c) => { camera = c; move(false); },
   closeUp: showWork,
   closeUpOn: () => !!closeup,
+  fileCard: (file) => closeup?.files.find((n) => n.file === file)?.id,
   live: () => { pause(); replayAt = null; drawActivity(); },
   follow: saved.follow ?? true,
   saveFollow: (follow) => vscode.setState({ ...vscode.getState(), follow }),
@@ -207,6 +208,8 @@ const big = createBigMap({
   curves: () => curves(scene!),
   mainCurves: () => mainLines(scene!) ?? [],
 });
+/** In the close-up also the files that have a card only there. */
+const nodesNow = () => new Map([...graph!.nodes, ...(closeup?.files ?? [])].map((n) => [n.id, n]));
 const nodeOf = (id: string) => nodesById.get(id);
 /** The card a node is drawn on: its own, or the box it is folded into. */
 const cardOf = (id: string) => cardsByNode.get(id);
@@ -229,14 +232,14 @@ function render(refit: boolean, at?: typeof camera | null): void {
   clearTimeout(renderTimer);
   drawNothing();
   view.classList.toggle('closeup', !!closeup);
-  nodesById = new Map(graph.nodes.map((n) => [n.id, n]));
+  nodesById = nodesNow();
   if (focus) {
     const ids = new Set(graph.nodes.map((n) => n.id));
     const seeds = focus.seeds.filter((s) => ids.has(s));
     if (seeds.length) focus = { ...focus, seeds };
     else focus = null; // its code is gone
   }
-  shown = closeup ? exactly(graph, closeup.ids) : !focus ? graph : focus.only ? exactly(graph, focus.seeds) : subgraph(graph, focus.seeds);
+  shown = closeup ? exactly({ ...graph, nodes: [...graph.nodes, ...closeup.files], edges: [...graph.edges, ...closeup.uses] }, closeup.ids) : !focus ? graph : focus.only ? exactly(graph, focus.seeds) : subgraph(graph, focus.seeds);
   const fold = !closeup && !showAll && shown.nodes.length > FOLD_ABOVE;
   // Between whole boxes, screen links say little and cover everything.
   if (!showNav || fold) shown = { ...shown, edges: shown.edges.filter((e) => e.kind !== 'nav') };
@@ -287,7 +290,7 @@ function render(refit: boolean, at?: typeof camera | null): void {
   }
   for (const b of scene.bands) {
     // After the lines, so that no line crosses the name.
-    const name = h('h2', { class: b.lane }, LANE_NAME[b.lane], h('small', {}, stackFor(b.lane)));
+    const name = h('h2', { class: b.lane }, ...bandName(b.lane));
     Object.assign(name.style, { left: `${b.x + 18}px`, top: `${b.y}px` });
     world.append(name);
   }
@@ -389,7 +392,7 @@ function nodeCard(n: FlowNode): HTMLElement {
   el.title = title;
   // Cards outlive the list of changes, so this is looked up when it is needed.
   el.addEventListener('pointerenter', () => (el.title = change() ? `${title}\nClick to see the change in code` : title));
-  el.addEventListener('dblclick', () => setFocus({ seeds: [n.id], title: n.label }));
+  if (n.kind !== 'file') el.addEventListener('dblclick', () => setFocus({ seeds: [n.id], title: n.label }));
   return el;
 }
 
@@ -412,6 +415,13 @@ function foldedCard(c: Card): HTMLElement {
     c.lane === 'fe' && h('span', { class: 'thumbs' }, ...m.slice(0, 4).map(thumbnail)));
 }
 
+/** Changed files stand between the tables and the screens, but that does not make them backend code. */
+function bandName(lane: Lane): Child[] {
+  const inBand = closeup?.files.length && lane === 'be' ? shown!.nodes.filter((n) => n.lane === lane) : [];
+  if (inBand.length && inBand.every((n) => n.kind === 'file')) return ['Files'];
+  return [inBand.some((n) => n.kind === 'file') ? `${LANE_NAME[lane]} and files` : LANE_NAME[lane], h('small', {}, stackFor(lane))];
+}
+
 function stackFor(lane: Lane): string {
   const nodes = graph!.nodes.filter((n) => n.lane === lane);
   if (lane === 'db') return [...new Set(nodes.map((n) => n.sub))].join(' + ');
@@ -421,7 +431,8 @@ function stackFor(lane: Lane): string {
 
 /** Not one card: three empty bands, each asking for another folder, would send the user the wrong way. */
 function drawNothing(): void {
-  const none = !graph!.nodes.length;
+  // Its first files have no card of their own, but the close-up shows them.
+  const none = !graph!.nodes.length && !closeup;
   nothing.hidden = !none;
   world.hidden = none;
   if (!none) return;
@@ -655,19 +666,20 @@ function drawDetails(): void {
   };
   const part = (title: string, edges: FlowEdge[], other: (e: FlowEdge) => string) =>
     edges.length > 0 && h('div', {}, h('h4', {}, title), h('ul', {}, ...edges.map((e) => row(e, other(e)))));
-  const from = graph.edges.filter((e) => e.from === n.id);
-  const to = graph.edges.filter((e) => e.to === n.id);
+  const edges = closeup ? [...graph.edges, ...closeup.uses] : graph.edges;
+  const from = edges.filter((e) => e.from === n.id);
+  const to = edges.filter((e) => e.to === n.id);
   const none = from.length + to.length === 0;
   fill(details,
-    h('div', { class: 'top' }, h('span', { class: `tag ${n.lane}` }, { table: 'Table', endpoint: 'Route', job: 'Background job', missing: 'No backend found', external: 'External API', screen: 'Screen' }[n.kind]),
+    h('div', { class: 'top' }, h('span', { class: `tag ${n.lane}` }, { table: 'Table', endpoint: 'Route', job: 'Background job', missing: 'No backend found', external: 'External API', screen: 'Screen', file: 'File' }[n.kind]),
       h('button', { class: 'close', 'aria-label': 'Close details', onclick: () => select(null) }, '×')),
     h('h3', {}, n.method ? h('em', { class: `m ${n.method}` }, n.method) : null, n.label),
     n.file ? h('button', { class: 'src', onclick: () => vscode.postMessage({ type: 'open', file: n.file, line: n.line }) }, `${n.file}:${n.line}`) : null,
     n.kind === 'missing' && h('p', {}, 'The frontend calls this, but no route for it was found. Add the backend folder, or let your AI find it.'),
     ...changesOf(n).map((f) => h('button', { class: 'wide', title: f.name, onclick: () => review.open(f.id) }, `Show the change in ${fileName(f.name)}`)),
-    h('button', { class: 'wide', onclick: () => setFocus({ seeds: [n.id], title: n.label }) }, 'Show only this flow'),
-    n.kind !== 'external' && n.lane !== 'fe' && h('button', { class: 'wide', onclick: () => showImpact({ kind: 'node', id: n.id }) }, 'What breaks if I change this?'),
-    n.lane === 'fe' && h('button', { class: 'wide', onclick: () => showImpact({ kind: 'file', file: n.file }) }, 'What breaks if I change this?'),
+    n.kind !== 'file' && h('button', { class: 'wide', onclick: () => setFocus({ seeds: [n.id], title: n.label }) }, 'Show only this flow'),
+    n.kind !== 'external' && n.kind !== 'file' && n.lane !== 'fe' && h('button', { class: 'wide', onclick: () => showImpact({ kind: 'node', id: n.id }) }, 'What breaks if I change this?'),
+    (n.lane === 'fe' || n.kind === 'file') && h('button', { class: 'wide', onclick: () => showImpact({ kind: 'file', file: n.file }) }, 'What breaks if I change this?'),
     part(n.lane === 'fe' ? 'Gets and sends data' : 'Tables', from.filter((e) => e.kind !== 'nav'), (e) => e.to),
     part('Used by', to.filter((e) => e.kind !== 'nav'), (e) => e.from),
     part('Goes to', from.filter((e) => e.kind === 'nav'), (e) => e.to),
@@ -1242,7 +1254,7 @@ window.addEventListener('message', (event: MessageEvent<FlowToWebview>) => {
       if (changes && !agent.held() && !lookingElsewhere()) turnTo(next);
       else if (old && sameDrawing(old, graph)) {
         const moved = !samePlaces(old, graph);
-        nodesById = new Map(graph.nodes.map((n) => [n.id, n]));
+        nodesById = nodesNow();
         drawNothing(); // its text also counts files
         drawStatus();
         if (moved) {

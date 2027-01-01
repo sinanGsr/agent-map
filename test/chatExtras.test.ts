@@ -36,7 +36,7 @@ describe('triggerAt', () => {
 describe('menus', () => {
   const opus = { value: 'opus', id: 'o-1', name: 'Opus', hint: '', efforts: ['low', 'max'], auto: true };
   const info = { models: [{ ...opus, value: 'default', name: 'Default (recommended)' }, opus, { ...opus, value: 'mini', id: 'm', name: 'Mini', efforts: [] }], commands: [] };
-  const s = { busy: false, mode: 'settings' as const, model: '', effort: '' };
+  const s = { busy: false, mode: 'settings' as const, model: '', effort: '', ponytail: false };
   it('names the model that is really used', () => {
     expect(modelLabel(null, s)).toBe('Choose model');
     expect(modelLabel(info, { ...s, applied: { model: 'o-1', effort: 'low' } })).toBe('Opus');

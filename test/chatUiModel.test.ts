@@ -18,7 +18,7 @@ describe('model names', () => {
   it('say the version', () => {
     expect(modelName(m('Opus', 'Opus 5.6 · For complex work'))).toEqual({ name: 'Opus 5.6', hint: 'For complex work' });
     const info = { models: [m('Default (recommended)', 'Opus 5.6 · For complex work', 'default')], commands: [] };
-    expect(modelLabel(info, { busy: false, mode: 'settings', model: 'default', effort: '' })).toBe('Opus 5.6');
+    expect(modelLabel(info, { busy: false, mode: 'settings', model: 'default', effort: '', ponytail: false })).toBe('Opus 5.6');
   });
   it('stay as they are when the description says something else', () => {
     expect(modelName(m('Custom', 'Set by your company · internal')).name).toBe('Custom');

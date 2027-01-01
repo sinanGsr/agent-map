@@ -1,6 +1,6 @@
 // Runs the user's own Claude Code once, read-only, and returns its answer. The extension itself never
 // talks to the network: this uses the program and the account the user already has.
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -26,6 +26,20 @@ export function findClaude(): string {
 export function claudeIdentity(): string {
   const path = findClaude();
   return `${path} ${versionOf(path)}`;
+}
+
+const helps = new Map<string, Promise<string>>();
+/** Whether the user's Claude Code has this option: an older one would not start with an option it does not know. */
+export async function knowsOption(option: string): Promise<boolean> {
+  const id = claudeIdentity();
+  let help = helps.get(id);
+  if (!help) {
+    help = new Promise((done) => execFile(findClaude(), ['--help'], { timeout: 5000 }, (err, out) => done(err ? '' : out)));
+    helps.set(id, help);
+  }
+  const text = await help;
+  if (!text) helps.delete(id); // too slow this time: ask again the next time
+  return text.includes(option);
 }
 
 /** On a tie, or when no version is known, the first one. */

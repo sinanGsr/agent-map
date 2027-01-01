@@ -44,7 +44,7 @@ const KEY_STEP = 24;
 export function createChat(host: ChatHost): Chat {
   const saved: ChatSaved = { ...host.saved };
   const save = (change: ChatSaved) => host.save({ ...Object.assign(saved, change) });
-  let status: ChatStatus = { busy: false, mode: 'auto', model: '', effort: '' };
+  let status: ChatStatus = { busy: false, mode: 'auto', model: '', effort: '', ponytail: false };
 
   // ---------- parts ----------
 

@@ -41,7 +41,7 @@ describe('the story of a prompt', () => {
     const missing = node('miss:PUT /user', { lane: 'be', kind: 'missing', file: '', line: 0 });
     const work = [screen('Profile'), edit('api/saveUser.ts', { action: 'create' })];
     const before = closeUpOf(graphOf([missing, node('Profile')], ['Profile>miss:PUT /user']), work)!;
-    expect(before).toMatchObject({ ids: ['miss:PUT /user', 'Profile'], changed: ['Profile'] });
+    expect(before).toMatchObject({ ids: ['miss:PUT /user', 'Profile', 'be:file api/saveUser.ts'], changed: ['Profile', 'be:file api/saveUser.ts'] });
     expect(closeUpOf(linked, work)).toMatchObject({ changed: ['Profile', 'saveUser'] });
     expect(closeUpOf(linked, work)!.ids).not.toContain('miss:PUT /user');
   });
@@ -53,10 +53,9 @@ describe('the story of a prompt', () => {
     expect(up.edits.get('Profile')).toBe(work[2]);
   });
 
-  it('only edits that worked, and only those on the map', () => {
+  it('only edits that worked', () => {
     expect(closeUpOf(linked, [])).toBeNull();
-    expect(closeUpOf(linked, [edit('app/Home.tsx', { action: 'read' }), edit('app/Home.tsx', { ok: false }), edit('README.md'), edit('', { file: undefined })])).toBeNull();
-    expect(closeUpOf(linked, [screen('Profile'), edit('README.md')])!.changed).toEqual(['Profile']);
+    expect(closeUpOf(linked, [edit('app/Home.tsx', { action: 'read' }), edit('app/Home.tsx', { ok: false }), edit('', { file: undefined })])).toBeNull();
   });
 });
 
@@ -70,10 +69,10 @@ describe('an edit that could be about several nodes', () => {
     expect(closeUpOf(graph, [edit('api/all.ts'), screen('A')])!.changed).toEqual(['save', 'A']);
     expect(closeUpOf(graph, [edit('api/all.ts', { line: 10 }), edit('app/Form.tsx')])!.changed).toEqual(['save', 'A']);
   });
-  it('without a hint: all when few, none when many', () => {
+  it('without a hint: all when few, the file itself when many', () => {
     expect(closeUpOf(graph, [edit('app/Form.tsx')])!.changed).toEqual(['A', 'B']);
-    expect(closeUpOf(graph, [edit('app/Bar.tsx')])).toBeNull();
-    expect(closeUpOf(graph, [screen('C'), edit('api/all.ts')])!.changed).toEqual(['C']);
+    expect(closeUpOf(graph, [edit('app/Bar.tsx')])!.changed).toEqual(['be:file app/Bar.tsx']);
+    expect(closeUpOf(graph, [screen('C'), edit('api/all.ts')])!.changed).toEqual(['C', 'be:file api/all.ts']);
   });
   it('is certain when it shows the piece', () => {
     const wire = [{ kind: 'button' as const, label: 'Save' }];
@@ -142,5 +141,34 @@ describe('several agents at once', () => {
     const up = closeUpOf(graph, [by('slow', 'S0'), ...range(5).map((i) => by('fast', `S${i + 1}`))])!;
     expect(up.changed).toContain('S0');
     expect(up.changed).toHaveLength(4);
+  });
+});
+
+describe('a changed file without a card', () => {
+  const graph = graphOf([node('A'), node('B'), node('C'), node('D'), node('E'), route('list', 'api/all.ts', 1), route('save', 'api/all.ts', 9)], ['A>list'], { 'app/format.ts': ['A', 'B', 'C', 'D', 'E'] });
+
+  it('is drawn alone when nothing uses it, such as a settings file', () => {
+    const up = closeUpOf(graph, [edit('app/ios/Config/Base.xcconfig')])!;
+    expect(up).toMatchObject({ ids: ['be:file app/ios/Config/Base.xcconfig'], more: 0, uses: [] });
+    expect(up.files[0]).toMatchObject({ kind: 'file', label: 'Base.xcconfig', sub: 'ios/Config' });
+  });
+  it('also on an empty map', () => {
+    expect(closeUpOf(graphOf([], []), [edit('app/index.html', { action: 'create' })])!.ids).toEqual(['be:file app/index.html']);
+  });
+  it('is linked to what uses it, and says how many more there are', () => {
+    const up = closeUpOf(graph, [edit('app/format.ts')])!;
+    expect(up.uses.map((e) => e.from)).toEqual(['A', 'B', 'C', 'D']);
+    expect(up.more).toBe(1);
+  });
+  it('has no card of its own once an edit tells which route it is', () => {
+    expect(closeUpOf(graph, [edit('api/all.ts', { line: 1 }), edit('api/all.ts', { line: 10 })])!.files).toEqual([]);
+  });
+  it('leaves nothing behind for the next time', () => {
+    closeUpOf(graph, [edit('app/format.ts')]);
+    expect(closeUpOf(graph, [screen('B')])!.ids).toEqual(['B']);
+  });
+  it('the newest one is always there, however many', () => {
+    const up = closeUpOf(graph, range(6).map((i) => edit(`app/f${i}.json`)))!;
+    expect(up.changed).toEqual(['be:file app/f3.json', 'be:file app/f4.json', 'be:file app/f5.json']);
   });
 });

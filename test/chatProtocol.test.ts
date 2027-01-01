@@ -261,6 +261,12 @@ describe('chatArgs', () => {
     expect(args.slice(-2)).toEqual(['--add-dir', '/b']);
   });
 
+  it('passes the rules the user switched on, and makes them count in a conversation that has begun', () => {
+    expect(chatArgs({ dirs: ['/a'], mode: 'settings', rules: 'Be brief', keepsRules: true }).slice(-4)).toEqual(['--append-system-prompt', 'Be brief', '--system-prompt-snapshot', 'off']);
+    // An older Claude Code does not start with an option it does not know.
+    expect(chatArgs({ dirs: ['/a'], mode: 'settings', rules: 'Be brief' }).slice(-2)).toEqual(['--append-system-prompt', 'Be brief']);
+  });
+
   it('passes the chosen mode and the conversation to continue', () => {
     expect(chatArgs({ dirs: ['/a'], mode: 'ask', resume: 's1' }).slice(-4)).toEqual(['--permission-mode', 'default', '--resume', 's1']);
   });
