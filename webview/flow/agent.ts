@@ -8,6 +8,7 @@ import { AgentQueue, isEdit, type MapStep, type Turn } from './agentQueue';
 import { WorkLog } from './agentWork';
 import { freshItems, targetOf, type AgentTarget } from './agentTarget';
 import { TrailFeed, type Recorded } from './agentTrail';
+import { createTeam, type Spot } from './agentTeam';
 import { nameOfPiece, result, say, type Scenery } from './agentWords';
 import { h } from './dom';
 import type { Card, Rect, Scene } from './layout';
@@ -31,13 +32,9 @@ export interface AgentHost {
   saveFollow(on: boolean): void;
 }
 
-/** Where a step is on the drawing. */
-interface Place extends Scenery {
-  /** The part to point at. */
-  rect: Rect;
+/** Where a step is on the drawing. `rect`: the part to point at. `exact`: that is a piece of the screen. */
+interface Place extends Spot {
   card: Card | null;
-  /** `rect` is the exact piece of the screen. */
-  exact: boolean;
 }
 
 /** A piece that was not on the screen before the edit. */
@@ -84,6 +81,10 @@ export function createAgent(host: AgentHost) {
   /** The last live step in a file, to come back to after a replay. */
   let work: MapStep | null = null;
   let place: Place | null = null;
+  /** The last step in a file that was shown, of Claude or of an agent it started. */
+  let latest: MapStep | null = null;
+  /** What Claude's cursor points at, also while it thinks. */
+  let mainSpot: string | undefined;
   /** A chat turn is running: its steps lead, the recording of the same work is ignored. */
   let turn = false;
   /** This turn has shown something. Its first step ends a replay; later the user may start one again. */
@@ -100,12 +101,32 @@ export function createAgent(host: AgentHost) {
   let lateTimer: number | undefined;
 
   const now = () => performance.now();
-  const sync = () => cursor.sync(host.camera(), size);
+  const sync = () => {
+    cursor.sync(host.camera(), size);
+    team.sync();
+  };
+  const team = createTeam({
+    camera: host.camera,
+    size: () => size,
+    look(s) {
+      const t = targetFor(s);
+      noteEdited(s, t);
+      return { target: t, place: placeOf(t), scenery: scenery(t) };
+    },
+    tip: (p, s) => tip(p as Place, s),
+    area: (p) => workArea(p as Place),
+    mood: (s) => moodOf(s),
+    typed: (s, t, p) => typed(s, t, p),
+    closeUp: (s) => void closeUpOfTeam(s),
+    taken: () => (cursor.visible ? mainSpot : undefined),
+    run: () => run(),
+  });
 
   // ---------- input ----------
 
   function onChat(msg: ChatToWebview): void {
     if (msg.type === 'agentStep') return onStep(msg.step);
+    if (msg.type === 'chatAgents') return team.setAgents(msg.agents);
     // Stopped, crashed or cleared: no 'done' may come, and the cursor must not wait for it.
     if (msg.type !== 'chat' && msg.type !== 'chatStatus') return;
     if (msg.status.busy) turn = true;
@@ -122,8 +143,10 @@ export function createAgent(host: AgentHost) {
       if (replaying !== null) host.live();
     }
     log.note(s);
-    queue.push(s);
-    pump();
+    if (!s.agent) {
+      queue.push(s);
+      pump();
+    } else if (!team.push(s) && isEdit(s)) closeUpOfTeam(s); // one too many for a cursor: the change is shown all the same
     // Denied or failed. The cursor may be elsewhere by now, but the picture must not go on claiming that change.
     if (isEdit(s) && s.phase === 'end' && s.ok === false && host.closeUpOn()) catchUp();
   }
@@ -143,6 +166,7 @@ export function createAgent(host: AgentHost) {
     const key = `${at} ${s?.file ?? ''}`;
     if (replaying === key) return;
     replaying = key;
+    team.pause();
     if (s) begin(s, true);
     else cursor.hide();
   }
@@ -150,6 +174,7 @@ export function createAgent(host: AgentHost) {
   function endReplay(): void {
     if (replaying === null) return;
     replaying = null;
+    team.resume();
     const c = queue.current?.step;
     if (c && c.action !== 'done') {
       // Thinking has no place of its own: first back to where the work was.
@@ -185,7 +210,7 @@ export function createAgent(host: AgentHost) {
     // It may be over already, but the user sees it only now.
     const s: MapStep = given.action === 'done' ? given : { ...given, phase: 'start' };
     step = s;
-    if (s.file && replaying === null) work = s;
+    if (s.file && replaying === null) work = latest = s;
     closeUp(s);
     aim(s);
     const first = !cursor.visible;
@@ -196,7 +221,7 @@ export function createAgent(host: AgentHost) {
     }
     cursor.show();
     if (followBtn.hidden) setFollow(follow);
-    cursor.say(say(s, target, place ?? scenery()), { typed: typed(s), tone: s.action === 'wait' ? 'ask' : s.action === 'done' ? 'good' : undefined });
+    cursor.say(say(s, target, place ?? scenery()), { typed: typed(s, target, place), tone: s.action === 'wait' ? 'ask' : s.action === 'done' ? 'good' : undefined });
     if (s.action === 'done') {
       over = true;
       restTimer = window.setTimeout(rest, REST);
@@ -208,11 +233,12 @@ export function createAgent(host: AgentHost) {
   function rest(): void {
     if (host.closeUpOn() && follower.held(now())) return void (restTimer = window.setTimeout(rest, 1000));
     endCloseUp();
+    team.clear();
     cursor.leave();
   }
 
   /** The new text, only next to the screen it is on. A question is not the place to act out the change. */
-  const typed = (s: MapStep) => (s.action === 'edit' && place && !place.box ? target.typed : undefined);
+  const typed = (s: MapStep, t: AgentTarget, p: Scenery | null) => (s.action === 'edit' && p && !p.box ? t.typed : undefined);
 
   /** The same step, but now it is known what it is about. */
   function update(s: MapStep): void {
@@ -220,7 +246,7 @@ export function createAgent(host: AgentHost) {
     const old = place?.rect;
     const redrawn = closeUp(s);
     aim(s);
-    cursor.correct(say(s, target, place ?? scenery()), typed(s));
+    cursor.correct(say(s, target, place ?? scenery()), typed(s, target, place));
     // Drawing anew ends the flight, wherever the pointer was.
     if (place && (redrawn || !old || old.x !== place.rect.x || old.y !== place.rect.y)) go(queue.behind);
   }
@@ -256,6 +282,14 @@ export function createAgent(host: AgentHost) {
     return swap(() => host.closeUp(edits));
   }
 
+  /** An agent Claude started changed something. Claude's own cursor did not do it, and only finds its place again. */
+  function closeUpOfTeam(s: MapStep): void {
+    latest = s;
+    if (!closeUp(s) || !cursor.visible || !step) return;
+    aimAgain();
+    if (place) go(false);
+  }
+
   /** The user has the map in hand: catch up as soon as they let go. */
   function closeUpLater(): void {
     clearTimeout(lateTimer);
@@ -268,8 +302,8 @@ export function createAgent(host: AgentHost) {
 
   /** Show all edits so far, whatever the cursor is doing. True: the map was drawn anew. */
   function catchUp(): boolean {
-    if (!work || !step || dismissed || !follow || replaying !== null) return false;
-    if (!swap(() => host.closeUp(log.upTo(work!)))) return false;
+    if (!latest || !step || dismissed || !follow || replaying !== null) return false;
+    if (!swap(() => host.closeUp(log.upTo(latest!)))) return false;
     aimAgain();
     return true;
   }
@@ -292,6 +326,9 @@ export function createAgent(host: AgentHost) {
     const c = host.camera();
     follower.stop();
     cursor.goTo({ x: (at.x * cam.z + cam.x - c.x) / c.z, y: (at.y * cam.z + cam.y - c.y) / c.z }, 0, () => {});
+    mainSpot = undefined;
+    team.moved(cam, c);
+    team.settle(true);
     return true;
   }
 
@@ -302,22 +339,31 @@ export function createAgent(host: AgentHost) {
 
   /** Work out target and place. A step that is nowhere on the map leaves the cursor where it is. */
   function aim(s: MapStep): void {
-    const g = host.graph();
-    target = g && s.file ? targetOf(g, s) : { nodes: [] };
+    target = targetFor(s);
     place = placeOf(target);
     if (place) lastTarget = target;
+    noteEdited(s, target);
+  }
+
+  function targetFor(s: MapStep): AgentTarget {
+    const g = host.graph();
+    return g && s.file ? targetOf(g, s) : { nodes: [] };
+  }
+
+  /** Remember the screens as they are now, to see later what is new on them. */
+  function noteEdited(s: MapStep, t: AgentTarget): void {
     if (s.action !== 'edit') return;
-    for (const id of target.nodes) {
+    for (const id of t.nodes) {
       const n = host.nodeOf(id);
       if (n?.lane === 'fe') edited.set(id, { wire: edited.get(id)?.wire ?? n.wire ?? [], at: now() });
     }
   }
 
   /** Name for the popup when there is nothing to point at. */
-  function scenery(): Scenery {
-    const node = target.nodes.length === 1 ? host.nodeOf(target.nodes[0]) : undefined;
+  function scenery(t = target): Scenery {
+    const node = t.nodes.length === 1 ? host.nodeOf(t.nodes[0]) : undefined;
     // In a close-up most of the map is out of view, and that is no news.
-    return { node, away: target.nodes.length > 0 && !host.closeUpOn() };
+    return { node, away: t.nodes.length > 0 && !host.closeUpOn() };
   }
 
   function go(hurry: boolean): void {
@@ -331,6 +377,8 @@ export function createAgent(host: AgentHost) {
     if (next) follower.fly(cam, next, AgentCursor.duration(400, hurry));
     else follower.stop();
     const here = place;
+    if (here) mainSpot = here.key;
+    team.spread();
     cursor.goTo(to, ms, () => {
       if (here?.exact) cursor.ring(here.rect);
       cursor.setMood(moodOf(s), here ? workArea(here) : null, (next ?? cam).z);
@@ -351,12 +399,12 @@ export function createAgent(host: AgentHost) {
     // Several candidates: only the box they share is certain.
     if (seen.length > 1 && t.item === undefined && !scene.fold) {
       const box = scene.boxes.find((b) => seen.every((id) => b.members.some((n) => n.id === id)));
-      if (box) return { rect: { x: box.x, y: box.y, w: Math.min(box.w, 180), h: 30 }, card: null, exact: false };
+      if (box) return { rect: { x: box.x, y: box.y, w: Math.min(box.w, 180), h: 30 }, card: null, exact: false, key: `box ${box.x} ${box.y}` };
     }
     const card = host.cardOf(seen[0])!;
     const node = t.nodes.length === 1 || t.item !== undefined ? host.nodeOf(seen[0]) : undefined;
     const piece = t.item !== undefined && seen[0] === t.nodes[0] && card.node ? measure(card, t.item) : null;
-    return { rect: piece ?? card, card, exact: !!piece, node, box: card.members && card.title };
+    return { rect: piece ?? card, card, key: card.id, exact: !!piece, node, box: card.members && card.title };
   }
 
   /** A piece of the drawn screen, in map coordinates. null: it did not fit on the drawing. */
@@ -401,6 +449,8 @@ export function createAgent(host: AgentHost) {
     if (follower.held(now()) || (!follow && replaying === null)) return null;
     const card = p.card ?? p.rect;
     if (host.closeUpOn()) {
+      // Several agents: everything was fitted in, and the map belongs to nobody alone.
+      if (team.working()) return null;
       // It is large already. Only a close-up that does not fit in the window has to move.
       const cam = host.camera();
       const [l, t] = [card.x * cam.z + cam.x, card.y * cam.z + cam.y];
@@ -444,11 +494,12 @@ export function createAgent(host: AgentHost) {
   // ---------- frames, only while something moves ----------
 
   function run(): void {
-    if (!frame && (cursor.gliding || follower.flying)) frame = requestAnimationFrame(tick);
+    if (!frame && (cursor.gliding || team.gliding() || follower.flying)) frame = requestAnimationFrame(tick);
   }
   function tick(t: number): void {
     frame = 0;
     cursor.step(t);
+    team.step(t);
     const cam = follower.step(t);
     // The host draws map and cursor together in its own frame, or the cursor would swim on the map.
     if (cam) host.setCamera(cam);
@@ -464,12 +515,15 @@ export function createAgent(host: AgentHost) {
     if (refit) follower.stop(); // it was on its way to a place on the old map
     if (swapping) return;
     const fresh = popFresh();
-    if (!cursor.visible || !step) return;
+    if (!cursor.visible || !step) return team.settle(false);
     cursor.ring(null);
     // No flight: the same thing is only drawn somewhere else.
     aimAgain();
     if (place) cursor.goTo(tip(place, step), 0, () => {});
-    if (fresh && !queue.behind && (step.phase === 'end' || step.action === 'think')) return visit(fresh);
+    mainSpot = place?.key;
+    team.settle(false);
+    // With agents at work the new piece is most likely theirs, and their own cursor is there.
+    if (fresh && !team.working() && !queue.behind && (step.phase === 'end' || step.action === 'think')) return visit(fresh);
     if (place) {
       if (place.exact && step.phase === 'start') cursor.ring(place.rect);
       cursor.setMood(moodOf(step), workArea(place), host.camera().z);
@@ -524,5 +578,5 @@ export function createAgent(host: AgentHost) {
     go(false);
   }
 
-  return { layers: [cursor.el, followBtn], busy: () => turn, held: () => follower.held(now()), onChat, onActivity, replay, endReplay, hold, dismiss, closeUpLater, sync, rendered };
+  return { layers: [team.el, cursor.el, followBtn], busy: () => turn, held: () => follower.held(now()), onChat, onActivity, replay, endReplay, hold, dismiss, closeUpLater, sync, rendered };
 }

@@ -420,3 +420,62 @@ describe('found in the safety review', () => {
     expect(t.notices).toHaveLength(1);
   });
 });
+
+describe('a change made by a command', () => {
+  const was = (text: string) => stateOf(bytes(text));
+
+  it('is listed and can be discarded, also when the file was deleted', async () => {
+    const t = setup({ [A]: 'one\n' });
+    t.c.baseline();
+    t.put('2\n');
+    t.c.command(A, was('one\n'), false);
+    t.c.command('/ws/gone.ts', was('x\n'), false);
+    expect(t.list()).toMatchObject([{ name: 'a.ts', state: 'edited', added: 1, removed: 1 }, { name: 'gone.ts', state: 'deleted', removed: 1 }]);
+    await t.discard();
+    expect([t.text(), t.text('/ws/gone.ts'), t.asked]).toEqual(['one\n', 'x\n', []]);
+  });
+
+  it('starts again from what the user kept, in the middle of a turn', async () => {
+    const t = setup({ [A]: 'one\n' });
+    t.c.baseline();
+    t.put('2\n');
+    t.c.command(A, was('one\n'), false);
+    t.c.keep(t.list().map((f) => f.id));
+    t.c.command(A, was('one\n'), false); // looked at again, nothing new
+    expect(t.list()).toEqual([]);
+    t.put('3\n');
+    t.c.command(A, was('one\n'), false);
+    await t.discard();
+    expect(t.text()).toBe('2\n');
+  });
+
+  it('keeps the oldest text over several messages and tools', async () => {
+    const t = setup({ [A]: 'one\n' });
+    t.c.baseline();
+    t.put('2\n');
+    t.c.command(A, was('one\n'), false);
+    t.c.baseline(); // the next message
+    t.put('3\n');
+    t.c.command(A, was('2\n'), false);
+    await t.discard();
+    expect(t.text()).toBe('one\n');
+    // A command, then an edit that is reported first.
+    t.c.baseline();
+    t.put('one\ntwo\nthree\n');
+    t.edit('t1', 'one\n2\nthree\n', TWO);
+    t.c.command(A, was('one\n'), false);
+    await t.discard();
+    expect(t.text()).toBe('one\n');
+  });
+
+  it('asks first when the user saved the file too, and never discards what is not certain', async () => {
+    const t = setup({ [A]: '2\n', '/ws/b.ts': '2\n' });
+    t.yes = false;
+    t.c.command(A, was('one\n'), true);
+    t.c.command('/ws/b.ts', undefined, false);
+    await t.discard();
+    expect(t.asked).toEqual([['a.ts']]);
+    expect(t.list()[1].stuck).toContain('not certain');
+    expect(t.text('/ws/b.ts')).toBe('2\n');
+  });
+});

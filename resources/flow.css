@@ -254,3 +254,10 @@ body.vscode-light .card[data-badge]::after { color: #fff; }
 .far .card[data-state]:not(.fe), .far .card[data-impact]:not(.fe), .far .card[data-state] .device, .far .card[data-impact] .device { box-shadow: 0 0 0 4px var(--s); }
 /* a lit path is what one looks for from far away */
 .far .line.lit { stroke-width: 4px; }
+
+/* One color per agent of Claude (ChatAgent.color), on the map and in the chat. Claude itself keeps --ai. */
+[data-agent] { --who: var(--ai); }
+[data-agent="0"] { --who: #38bdf8; } [data-agent="1"] { --who: #f472b6; } [data-agent="2"] { --who: #a3e635; }
+[data-agent="3"] { --who: #fb923c; } [data-agent="4"] { --who: #2dd4bf; } [data-agent="5"] { --who: #facc15; }
+body.vscode-light [data-agent="0"] { --who: #0369a1; } body.vscode-light [data-agent="1"] { --who: #be185d; } body.vscode-light [data-agent="2"] { --who: #4d7c0f; }
+body.vscode-light [data-agent="3"] { --who: #c2410c; } body.vscode-light [data-agent="4"] { --who: #0f766e; } body.vscode-light [data-agent="5"] { --who: #a16207; }

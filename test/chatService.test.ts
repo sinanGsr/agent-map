@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatToWebview } from '../src/shared/chat';
 
-const fake = vi.hoisted(() => ({ sessions: [] as any[], hooked: false, trusted: true, answer: 'Start Claude Code' as string | undefined, asked: [] as string[], docs: [] as any[], info: [] as string[], undo: undefined as undefined | (() => void), trashed: [] as string[] }));
+const fake = vi.hoisted(() => ({ sessions: [] as any[], hooked: false, trusted: true, answer: 'Start Claude Code' as string | undefined, asked: [] as string[], docs: [] as any[], info: [] as string[], undo: undefined as undefined | (() => void), trashed: [] as string[], save: (_: any) => {}, touched: [] as any, spans: [] as any[] }));
 
 vi.mock('vscode', () => ({
   EventEmitter: class {
@@ -18,6 +18,7 @@ vi.mock('vscode', () => ({
     get isTrusted() { return fake.trusted; },
     get textDocuments() { return fake.docs; },
     notebookDocuments: [],
+    onDidSaveTextDocument: (f: (d: unknown) => void) => ((fake.save = f), { dispose() {} }),
     fs: {
       writeFile: async (u: { fsPath: string }, b: Uint8Array) => writeFileSync(u.fsPath, b),
       delete: async (u: { fsPath: string }, o: { useTrash?: boolean }) => {
@@ -31,6 +32,8 @@ vi.mock('vscode', () => ({
     showInformationMessage: (text: string) => (fake.info.push(text), new Promise((done) => (fake.undo = () => done('Undo')))) },
 }));
 vi.mock('../src/sources/hooks/installHooks', () => ({ hooksIn: async () => (fake.hooked ? 'x' : undefined) }));
+// Real Git is tested in commandFiles.test.ts; here the clock is a fake one.
+vi.mock('../src/chat/commandFiles', () => ({ Baseline: { take: async () => ({ touched: async (spans: any[]) => ((fake.spans = spans), fake.touched) }) } }));
 vi.mock('../src/chat/session', () => ({
   ChatSession: class {
     said: string[] = [];
@@ -86,7 +89,7 @@ const result = { type: 'result', subtype: 'success', result: '' };
 describe('ChatService', () => {
   beforeEach(() => {
     vi.useFakeTimers();
-    Object.assign(fake, { sessions: [], hooked: false, trusted: true, answer: 'Start Claude Code', asked: [], docs: [], info: [], undo: undefined, trashed: [] });
+    Object.assign(fake, { sessions: [], hooked: false, trusted: true, answer: 'Start Claude Code', asked: [], docs: [], info: [], undo: undefined, trashed: [], touched: [], spans: [] });
   });
   afterEach(() => void vi.useRealTimers());
 
@@ -100,7 +103,7 @@ describe('ChatService', () => {
     expect(fake.sessions).toHaveLength(1);
     expect(fake.sessions[0].said).toEqual(['  make it blue ', 'and bold']);
     expect(t.status().busy).toBe(true);
-    expect(t.chat.snapshot()[1]).toMatchObject({ type: 'agentStep', step: { action: 'think' } });
+    expect(t.chat.snapshot()[2]).toMatchObject({ type: 'agentStep', step: { action: 'think' } });
   });
 
   it('starts in auto mode, says so before it starts, and keeps another choice', async () => {
@@ -343,7 +346,7 @@ describe('keep or discard', () => {
   let dir = '';
   beforeEach(() => {
     vi.useFakeTimers();
-    Object.assign(fake, { sessions: [], hooked: false, trusted: true, answer: 'Start Claude Code', asked: [], docs: [], info: [], undo: undefined, trashed: [] });
+    Object.assign(fake, { sessions: [], hooked: false, trusted: true, answer: 'Start Claude Code', asked: [], docs: [], info: [], undo: undefined, trashed: [], touched: [], spans: [] });
     dir = realpathSync(mkdtempSync(path.join(tmpdir(), 'agent-map-')));
   });
   afterEach(() => {
@@ -385,6 +388,36 @@ describe('keep or discard', () => {
     expect(readFileSync(path.join(dir, 'a.ts'), 'utf8')).toBe('one\r\n2\r\n');
   });
 
+  it('shows the first change of a command that still runs', async () => {
+    const t = setup(undefined, dir);
+    const a = path.join(dir, 'a.ts');
+    await t.send('x');
+    fake.sessions.at(-1).feed(init, { type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'long' } }] } });
+    await vi.advanceTimersByTimeAsync(400);
+    writeFileSync(a, 'new\n');
+    fake.touched = [{ abs: a, before: { kind: 'missing' }, at: Date.now() }];
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(t.posts.some((p) => p.type === 'agentStep' && p.step.action === 'create')).toBe(true);
+    expect(t.status().busy).toBe(true);
+  });
+
+  it('is at work until the agents are done, and waits only a moment for Claude to go on', async () => {
+    const t = setup(undefined, dir);
+    await t.send('x');
+    const s = fake.sessions.at(-1);
+    s.feed(init, { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'A', name: 'Agent', input: { description: 'one' } }] } },
+      { type: 'system', subtype: 'task_started', task_id: 'k1', tool_use_id: 'A', task_type: 'local_agent', description: 'one' },
+      { type: 'user', tool_use_result: { isAsync: true }, message: { content: [{ type: 'tool_result', tool_use_id: 'A' }] } }, result);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(t.status().busy).toBe(true);
+    expect(t.chat.snapshot()[1]).toMatchObject({ type: 'chatAgents', agents: [{ name: 'one', status: 'running' }] });
+    s.feed({ type: 'system', subtype: 'task_notification', task_id: 'k1', status: 'completed' });
+    expect(t.status().busy).toBe(true);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(t.status().busy).toBe(false);
+    expect(t.posts.filter((p) => p.type === 'agentStep' && p.step.action === 'done')).toHaveLength(1);
+  });
+
   it('puts the files back as they were, and undoes that', async () => {
     const t = await worked();
     t.chat.handle({ type: 'chatChangeDiscard', ids: t.ids() });
@@ -399,6 +432,38 @@ describe('keep or discard', () => {
     expect(readFileSync(path.join(dir, 'a.ts'), 'utf8')).toBe('one\r\n2\r\n');
     expect(existsSync(path.join(dir, 'b.ts'))).toBe(true);
     expect(t.files()).toHaveLength(2);
+  });
+
+  it('lists what a command changed, and leaves out what the user saved', async () => {
+    const t = setup(undefined, dir);
+    const a = path.join(dir, 'a.ts');
+    const mine = path.join(dir, 'mine.ts');
+    await t.send('x');
+    const s = fake.sessions.at(-1);
+    s.feed(init, { type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'sed' } }] } });
+    writeFileSync(a, 'new\n');
+    writeFileSync(mine, 'mine\n');
+    const old = { kind: 'text', text: 'old\n', bytes: new TextEncoder().encode('old\n') };
+    fake.touched = [{ abs: a, before: old, at: Date.now() }, { abs: mine, before: old, at: Date.now() }];
+    fake.save({ uri: { scheme: 'file', fsPath: mine } });
+    s.feed({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1' }] } });
+    await vi.advanceTimersByTimeAsync(400);
+    const files = () => (t.chat.snapshot().find((m) => m.type === 'chatChanges') as any).files;
+    expect(files()).toMatchObject([{ name: 'app/a.ts', state: 'edited', added: 1, removed: 1 }]); // while Claude still works
+    expect(fake.spans[0].to).toBeLessThan(Infinity);
+    const steps = t.posts.flatMap((p) => (p.type === 'agentStep' && p.step.id.startsWith('cmd-') ? [p.step] : []));
+    expect(steps).toMatchObject([{ phase: 'start', action: 'edit', file: 'app/a.ts', before: 'old', after: 'new', line: 1 }, { phase: 'end', added: 1, removed: 1 }]);
+    s.feed(result);
+    await settle();
+    t.chat.handle({ type: 'chatChangeDiscard', ids: files().map((f: any) => f.id) });
+    await settle();
+    expect(readFileSync(a, 'utf8')).toBe('old\n');
+    expect(readFileSync(mine, 'utf8')).toBe('mine\n');
+    fake.touched = 1234;
+    await t.send('y');
+    s.feed({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 't2', name: 'Bash', input: {} }] } }, result);
+    await settle();
+    expect(t.texts().join()).toContain('1,234 files');
   });
 
   it('needs "Discard anyway" for later edits, and saved documents', async () => {

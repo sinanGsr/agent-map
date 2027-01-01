@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.10
+- **Several agents, several cursors:** when Claude starts agents for parts of the work, each gets a cursor of its own on the map, with its name and color. A list above the text box shows who is working, on what, and who is done
+- Agents that go on in the background count as work: the map, "Working…" and the list of changes wait until the last one is done
+- **The close-up opens for every change:** also when Claude edits with a command, the map zooms in on the changed screens, routes and tables and what they are connected to, from the first change on. With several agents it has room for the work of all of them
+- **See what is left of your Claude plan:** a bar in the text box shows how much of the 5-hour limit is left, in percent, and when it starts again. The weekly limit joins it when less than a quarter is left
+- **The list of changed files is no longer empty when Claude edits with commands:** newer versions of Claude Code often change files with `sed` or a script instead of the edit tool. Those files are now listed above the text box too, with the tick to keep and the cross to discard. This needs Git in the project
+- **Click a changed card on the map** to see its change in code, also outside of the close-up
+- Files that Claude deleted are in the list, marked "deleted", and can be brought back
+
 ## 0.0.9
 - **Keep or discard what Claude changed:** after a chat, a list above the text box shows the changed files, each with a cross to discard and a tick to keep, and both for all of them at once. Discarding puts the file back exactly as it was and offers **Undo**; if you changed the file yourself since, you are asked first
 - **See the change in code:** click a file in that list, or the changed card in the close-up, and the change is shown in the place of the map, with old and new lines, folded unchanged parts and colored code. Esc brings the map back

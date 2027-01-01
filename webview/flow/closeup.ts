@@ -17,6 +17,8 @@ export interface CloseUp {
 
 /** Per lane. More cards than this and they are too small to read. */
 const MAX_CHANGED = 3;
+/** With several agents at work each needs room: one more card per agent, up to this. */
+const MOST_CHANGED = 8;
 const MAX_CONNECTED = 4;
 /** Next to a changed card. Its neighbours are there to show what it is part of, not to be read one by one. */
 const MAX_BESIDE = 2;
@@ -34,8 +36,12 @@ export function closeUpOf(graph: FlowGraph, work: MapStep[]): CloseUp | null {
   story.forEach(({ step, nodes }, at) => {
     for (const id of nodes) all.set(id, { first: all.get(id)?.first ?? at, last: at, step });
   });
-  const kept = keepChanged(links, all, newest.nodes);
-  const { connected, more } = connect(links, all, kept, newest.nodes);
+  // What each agent did last is what the user sees happening now.
+  const latest = new Map(story.map(({ step, nodes }) => [step.agent, nodes]));
+  const current = [...new Set([...newest.nodes, ...[...latest.values()].flat()])];
+  const extra = latest.size - 1;
+  const kept = keepChanged(links, all, current, Math.min(MOST_CHANGED, MAX_CHANGED + extra));
+  const { connected, more } = connect(links, all, kept, current, Math.min(2, extra));
   const drawn = new Set([...kept, ...connected]);
   const changed = [...kept].sort((a, b) => all.get(a)!.first - all.get(b)!.first);
   return {
@@ -155,18 +161,18 @@ function resolve(graph: FlowGraph, links: Links, edits: MapStep[]): Resolved[] {
 
 // ---------- what fits ----------
 
-/** The newest edit always stays, then what belongs to it, then the most recent. */
-function keepChanged(links: Links, all: Map<string, Changed>, newest: string[]): Set<string> {
+/** The newest edit (of each agent) always stays, then what belongs to it, then the most recent. */
+function keepChanged(links: Links, all: Map<string, Changed>, newest: string[], most: number): Set<string> {
   const together = new Set(newest);
   // A set also visits what is added on the way, so this walks from one changed node to the next.
   for (const id of together) for (const other of nearOf(links, id)) if (all.has(other)) together.add(other);
   const rank = (id: string) => (newest.includes(id) ? 0 : together.has(id) ? 1 : 2);
   const order = [...all.keys()].sort((a, b) => rank(a) - rank(b) || all.get(b)!.last - all.get(a)!.last);
-  return new Set(order.filter(room(links, () => MAX_CHANGED)));
+  return new Set(order.filter(room(links, () => most)));
 }
 
 /** The unchanged nodes around the changed ones. */
-function connect(links: Links, all: Map<string, Changed>, kept: Set<string>, newest: string[]): { connected: Set<string>; more: number } {
+function connect(links: Links, all: Map<string, Changed>, kept: Set<string>, newest: string[], spare: number): { connected: Set<string>; more: number } {
   const recent = [...kept].sort((a, b) => all.get(b)!.last - all.get(a)!.last);
   // Neighbour -> how many changed nodes it touches: a route between a changed screen and a changed table matters most.
   const touches = new Map<string, number>();
@@ -177,7 +183,7 @@ function connect(links: Links, all: Map<string, Changed>, kept: Set<string>, new
     .filter((id) => !all.has(id))
     .sort((a, b) => Number(first.has(b)) - Number(first.has(a)) || touches.get(b)! - touches.get(a)!);
   const busy = new Set([...kept].map((id) => links.lane.get(id)!));
-  const fits = room(links, (lane) => (busy.has(lane) ? MAX_BESIDE : MAX_CONNECTED));
+  const fits = room(links, (lane) => (busy.has(lane) ? MAX_BESIDE : MAX_CONNECTED) + spare);
   const connected = new Set(direct.filter(fits));
   const more = touches.size - connected.size;
 

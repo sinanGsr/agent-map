@@ -10,16 +10,31 @@ import * as vscode from 'vscode';
 import type { FlowService } from '../flowService';
 import { toProjectRelative } from '../model/events';
 import { isExcluded } from '../model/exclude';
-import type { ChatFromWebview, ChatImage, ChatInfo, ChatItem, ChatMode, ChatStatus, ChatToWebview } from '../shared/chat';
+import type { ChatFromWebview, ChatImage, ChatInfo, ChatItem, ChatMode, ChatStatus, ChatToWebview, ChatUsage } from '../shared/chat';
 import { claudeIdentity, findClaude } from '../sources/claudeCli';
 import { hooksIn } from '../sources/hooks/installHooks';
 import { Changes, stateOf, TEXT_MAX, TOO_LARGE, UNREADABLE, type ChangeHost, type FileState } from './changes';
+import { Baseline } from './commandFiles';
+import { CommandSteps, type Command } from './commandSteps';
 import { EditorLink, realPath } from './editorLink';
 import { loadChat, pastChats } from './history';
-import { parseApplied, parseContext, parseInfo } from './info';
+import { parseApplied, parseContext, parseInfo, parseUsage } from './info';
 import { Protocol, type ProtocolEvent } from './protocol';
 import { ChatSession } from './session';
 import type { ToolEnv } from './toolFacts';
+
+/** Tools that can change any file without saying which. */
+const COMMANDS = /^(Bash|PowerShell$|mcp__)/;
+/** Commands come in quick succession: one look at the files for all of them. */
+const LOOK_MS = 300;
+/** A command that runs is looked after as well, so that the map shows its first change and not only the last. */
+const LOOK_MOST_MS = 10_000;
+/** When its agents are done, Claude goes on at once. If it does not in this time, it was the end. */
+const WAKE_MS = 2500;
+/** In a huge repository Git may take long. Then the message goes out, and this turn's commands are not listed. */
+const BASELINE_MS = 3000;
+/** The editor writes a file a moment before it says so. */
+const SAVE_MS = 1000;
 
 /** "2": asked again when auto mode became the default, because the first question did not mention it. */
 const CONFIRMED_KEY = 'agentMap.chat.confirmedFolders2';
@@ -54,11 +69,27 @@ export class ChatService implements vscode.Disposable {
   private info: ChatInfo | null;
   private applied: ChatStatus['applied'];
   private context: number | undefined;
+  private usage: ChatUsage = {};
   /** Our questions to Claude Code that are still open, by request id. */
   private readonly asked = new Map<string, (data: unknown) => void>();
   private readonly editor: EditorLink;
   /** Outlives "New chat": the files are still changed. */
   private readonly changes: Changes;
+  /** The files as they were at the user's message, to find what commands change. */
+  private baseline: Baseline | undefined;
+  /** When commands ran since then, by tool id. */
+  private readonly commands = new Map<string, Command>();
+  /** What they change, for the cursor and the close-up. */
+  private readonly commandSteps: CommandSteps;
+  /** Grows while a command runs on and on: the tests of a project may take many minutes. */
+  private pause = LOOK_MS;
+  private lookAt = 0;
+  /** Files the user saved in the editor since then, and when. */
+  private readonly saves = new Map<string, number>();
+  private readonly saving: vscode.Disposable;
+  private lookTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Looks never overlap. */
+  private looking: Promise<void> = Promise.resolve();
   private chats = 0;
   private protocol: Protocol;
   private session: ChatSession | undefined;
@@ -82,6 +113,7 @@ export class ChatService implements vscode.Disposable {
   private streamTimer: ReturnType<typeof setTimeout> | undefined;
   private stopTimer: ReturnType<typeof setTimeout> | undefined;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
+  private wakeTimer: ReturnType<typeof setTimeout> | undefined;
   private lastStatus = '';
 
   private readonly posted = new vscode.EventEmitter<ChatToWebview>();
@@ -93,6 +125,8 @@ export class ChatService implements vscode.Disposable {
   ) {
     this.protocol = this.newProtocol();
     this.changes = new Changes(this.changeHost());
+    this.commandSteps = new CommandSteps(this.toolEnv().fileKey);
+    this.saving = vscode.workspace.onDidSaveTextDocument((d) => d.uri.scheme === 'file' && this.saves.set(d.uri.fsPath, Date.now()));
     this.mode = state.get<ChatMode>(MODE_KEY, 'auto');
     this.model = state.get(MODEL_KEY, '');
     this.effort = state.get(EFFORT_KEY, '');
@@ -105,10 +139,13 @@ export class ChatService implements vscode.Disposable {
   /** Everything a webview needs that was just (re)loaded. */
   snapshot(): ChatToWebview[] {
     const step = this.protocol.currentStep();
+    const { agents, steps } = this.protocol.currentAgents();
     return [
       { type: 'chat', items: this.items, status: this.status() },
-      ...(step ? [{ type: 'agentStep' as const, step }] : []),
+      { type: 'chatAgents', agents },
+      ...[...(step ? [step] : []), ...steps].map((s) => ({ type: 'agentStep' as const, step: s })),
       { type: 'chatInfo', info: this.info },
+      { type: 'chatUsage', usage: this.usage },
       this.editor.active(),
       this.changes.message(),
     ];
@@ -191,7 +228,9 @@ export class ChatService implements vscode.Disposable {
   private async send(text: string, images: ChatImage[], chat: number): Promise<void> {
     if (!text.trim() && !images.length) return;
     const dirs = this.dirs();
-    if (!(await this.confirm(dirs, `Not sent:\n\n${text}`)) || !(await this.ensure(dirs, chat))) return;
+    if (!(await this.confirm(dirs, `Not sent:\n\n${text}`))) return;
+    await this.noteFiles(dirs); // before Claude hears of it, so that it cannot have changed anything yet
+    if (!(await this.ensure(dirs, chat))) return;
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = undefined;
     const id = randomUUID();
@@ -256,6 +295,63 @@ export class ChatService implements vscode.Disposable {
     }
     await this.state.update(CONFIRMED_KEY, dirs);
     return true;
+  }
+
+  // --- what commands change ---
+
+  private async noteFiles(dirs: string[]): Promise<void> {
+    if (this.protocol.busy) return; // this message joins the running turn
+    clearTimeout(this.lookTimer);
+    this.lookTimer = undefined;
+    await this.looking; // the last turn is still being compared with the old state
+    this.baseline = undefined;
+    this.commands.clear();
+    this.saves.clear();
+    this.changes.baseline();
+    this.commandSteps.reset();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<undefined>((done) => (timer = setTimeout(() => done(undefined), BASELINE_MS)));
+    this.baseline = await Promise.race([Baseline.take(dirs, readState), late]);
+    clearTimeout(timer);
+  }
+
+  /** `again`: nothing ended, but a command still runs. */
+  private lookSoon(again = false): void {
+    if (!this.baseline) return;
+    this.pause = again ? Math.min(LOOK_MOST_MS, this.pause * 1.5) : LOOK_MS;
+    // A long pause must not hold back what has just ended.
+    const at = Date.now() + this.pause;
+    if (this.lookTimer && this.lookAt <= at) return;
+    clearTimeout(this.lookTimer);
+    this.lookAt = at;
+    this.lookTimer = setTimeout(() => this.look(), this.pause);
+  }
+
+  private look(last = false): void {
+    clearTimeout(this.lookTimer);
+    this.lookTimer = undefined;
+    const { baseline } = this;
+    if (!baseline || !this.commands.size) return;
+    const spans = [...this.commands.values()].map((s) => ({ ...s }));
+    this.looking = this.looking.then(async () => {
+      const found = await baseline.touched(spans);
+      if (baseline !== this.baseline) return;
+      if (typeof found === 'number') {
+        if (last) this.notice('info', `Commands changed ${found.toLocaleString('en')} files. That is too many to list here for keep or discard: use Git to look through them.`);
+        return;
+      }
+      const written = [];
+      for (const { abs, before, at } of found) {
+        const saved = this.saves.get(abs);
+        // The user was the last to write it. What Claude may have done before that cannot be told apart.
+        if (saved !== undefined && at !== undefined && Math.abs(saved - at) < SAVE_MS) continue;
+        this.changes.command(abs, before, saved !== undefined);
+        written.push({ abs, before, at, now: readState(abs) });
+      }
+      if (!this.protocol.busy) return; // after "Done" the cursor must not start again
+      for (const step of this.commandSteps.take(written, spans)) this.posted.fire({ type: 'agentStep', step });
+      if (!last && !this.lookTimer && [...this.commands.values()].some((s) => s.to === Infinity)) this.lookSoon(true);
+    }).catch((err: Error) => console.error('Agent Map: could not compare the files', err));
   }
 
   // --- keep or discard ---
@@ -330,11 +426,23 @@ export class ChatService implements vscode.Disposable {
       this.posted.fire({ type: 'chatInfo', info });
     });
     this.askApplied();
+    this.askUsage();
   }
 
   /** A question to Claude Code itself, not to the model. An older version that does not know it is no problem. */
   private ask(subtype: string, fields: object, done: (data: unknown) => void): void {
     if (this.session) this.asked.set(this.session.control(subtype, fields), done);
+  }
+
+  /** Claude Code looks it up itself. No message to the model, so it costs nothing. */
+  private askUsage(): void {
+    this.ask('get_usage', { skip_behaviors: true }, (data) => this.setUsage(parseUsage(data)));
+  }
+
+  private setUsage(usage: ChatUsage | undefined): void {
+    if (!usage || JSON.stringify(usage) === JSON.stringify(this.usage)) return;
+    this.usage = usage;
+    this.posted.fire({ type: 'chatUsage', usage });
   }
 
   private askApplied(): void {
@@ -383,6 +491,7 @@ export class ChatService implements vscode.Disposable {
     const unread = this.protocol.unreadMessages();
     for (const [id, text] of unread) this.dropped.set(id, text);
     this.session?.interrupt(unread.map(([id]) => id));
+    for (const task_id of this.protocol.runningTasks()) this.ask('stop_task', { task_id }, () => {});
     if (this.stopTimer) clearTimeout(this.stopTimer);
     this.stopTimer = setTimeout(() => {
       // Typed after Stop, and lost with the process.
@@ -433,6 +542,7 @@ export class ChatService implements vscode.Disposable {
     this.lastStatus = '';
     this.protocol = this.newProtocol();
     this.posted.fire({ type: 'chat', items: [], status: this.status() });
+    this.posted.fire({ type: 'chatAgents', agents: [] });
   }
 
   private setModel(model: string): void {
@@ -487,6 +597,8 @@ export class ChatService implements vscode.Disposable {
       this.stopTimer = undefined;
       this.stopped();
     }
+    clearTimeout(this.wakeTimer);
+    this.wakeTimer = this.protocol.awaitsWake ? setTimeout(() => this.apply(this.protocol.noWake()), WAKE_MS) : undefined;
     this.postStatus();
   }
 
@@ -498,6 +610,12 @@ export class ChatService implements vscode.Disposable {
       case 'step':
         this.flushDelayed(); // the text before a step belongs before it
         this.posted.fire({ type: 'agentStep', step: e.step });
+        break;
+      case 'usage':
+        this.setUsage(e.usage);
+        break;
+      case 'agents':
+        this.posted.fire({ type: 'chatAgents', agents: e.agents });
         break;
       case 'reply':
         this.session?.write(e.message);
@@ -525,6 +643,9 @@ export class ChatService implements vscode.Disposable {
       case 'turnEnd':
         this.record({ kind: 'stop' });
         this.changes.turnEnd();
+        for (const s of this.commands.values()) s.to = Math.min(s.to, Date.now()); // the ones in the background
+        this.look(true);
+        this.askUsage();
         this.ask('get_context_usage', {}, (data) => {
           this.context = parseContext(data);
           this.postStatus();
@@ -532,13 +653,28 @@ export class ChatService implements vscode.Disposable {
         break;
       case 'toolStart':
         this.changes.start(e.id, e.tool, e.abs); // first: Claude Code may write any moment
+        if (COMMANDS.test(e.tool)) {
+          this.commands.set(e.id, { from: Date.now(), to: Infinity, agent: e.agent, text: JSON.stringify(e.input) });
+          this.lookSoon();
+        }
         this.record({ kind: 'tool', phase: 'pre', id: e.id, tool: e.tool, path: this.relative(e.abs), added: 0, removed: 0 });
         break;
       case 'toolReady':
         this.changes.ready(e.id);
+        // The user may have thought about it for minutes, and edited files meanwhile.
+        {
+          const waited = this.commands.get(e.id);
+          if (waited) waited.from = Date.now();
+        }
         break;
       case 'toolEnd': {
         this.changes.end(e);
+        if (e.abs && e.ok && e.tool !== 'Read') this.commandSteps.shown(e.abs, readState(e.abs)); // its own step showed it
+        const span = this.commands.get(e.id);
+        if (span) {
+          if (e.input.run_in_background !== true) span.to = Date.now();
+          this.lookSoon();
+        }
         if (!e.ok) break; // Claude Code calls PostToolUse only for tools that worked
         const tool = { kind: 'tool' as const, id: e.id, tool: e.tool, path: this.relative(e.abs), added: e.added, removed: e.removed };
         this.record({ ...tool, phase: 'pre', existed: e.existed });
@@ -648,13 +784,16 @@ export class ChatService implements vscode.Disposable {
   }
 
   private clearTimers(): void {
-    for (const t of [this.stopTimer, this.idleTimer]) if (t) clearTimeout(t);
+    for (const t of [this.stopTimer, this.idleTimer, this.wakeTimer]) if (t) clearTimeout(t);
     this.stopTimer = this.idleTimer = undefined;
   }
 
   dispose(): void {
     this.endSession(true);
     if (this.streamTimer) clearTimeout(this.streamTimer);
+    clearTimeout(this.lookTimer);
+    this.baseline = undefined;
+    this.saving.dispose();
     this.editor.dispose();
     this.posted.dispose();
   }

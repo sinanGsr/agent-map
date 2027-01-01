@@ -377,14 +377,18 @@ function nodeCard(n: FlowNode): HTMLElement {
       : n.lane === 'db'
         ? [h('b', {}, n.label), columnList(n)]
         : [n.method ? h('em', { class: `m ${n.method}` }, n.method) : h('em', { class: 'm EXT' }, 'EXT'), h('b', {}, n.label)];
-  // The close-up is about the change, so a click shows it. Once it is kept, the card is a card again.
+  // A click on a changed card shows the change. Once it is kept or discarded, the card is a card again.
+  const change = () => (edit ? changed.find((f) => f.file === edit.file) : impactFor || replayAt !== null ? undefined : changesOf(n)[0]);
   const act = () => {
-    const waits = edit && changed.find((f) => f.file === edit.file);
+    const waits = change();
+    // On the normal map also selected: the details are there when the user comes back from the code.
+    if (!waits || !edit) select(n.id);
     if (waits) review.open(waits.id);
-    else select(n.id);
   };
   const el = button(`card ${n.lane} ${n.kind}${edit ? ' close' : ''}`, title, act, ...body);
-  el.title = edit ? `${title}\nClick to see the change in code` : title;
+  el.title = title;
+  // Cards outlive the list of changes, so this is looked up when it is needed.
+  el.addEventListener('pointerenter', () => (el.title = change() ? `${title}\nClick to see the change in code` : title));
   el.addEventListener('dblclick', () => setFocus({ seeds: [n.id], title: n.label }));
   return el;
 }
@@ -1075,7 +1079,9 @@ function fit(at?: typeof camera | null): void {
 function fitCloseUp(s: Scene, w: number, hgt: number): void {
   // Room for the title above and the player below.
   const [top, bottom, side] = [52, 50, 16];
-  const z = Math.max(0.85, Math.min(1.8, (w - 2 * side) / s.w, (hgt - top - bottom) / s.h));
+  // Several agents change things in different places: seeing all of them matters more than the size.
+  const least = new Set(closeWork.map((s) => s.agent)).size > 1 ? 0.55 : 0.85;
+  const z = Math.max(least, Math.min(1.8, (w - 2 * side) / s.w, (hgt - top - bottom) / s.h));
   const age = (id: string) => closeWork.indexOf(closeup!.edits.get(id)!);
   const newest = cardOf([...closeup!.changed].sort((a, b) => age(b) - age(a))[0]) ?? s;
   const along = (size: number, from: number, to: number, middle: number) =>

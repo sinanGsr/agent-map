@@ -290,6 +290,10 @@ export class Changes {
   private showing: string | null = null;
   private lastPost = '[]';
   private discarding = false;
+  /** `clock` when the user's last message went out: the state commands are compared with. */
+  private base = 0;
+  /** Kept since then. What the user kept is the new "before" of a file. */
+  private readonly settled = new Map<string, FileState>();
 
   constructor(private readonly host: ChangeHost) {}
 
@@ -345,6 +349,36 @@ export class Changes {
     p.left = now;
     p.at = ++this.clock;
     p.reported = { added: p.reported.added + e.added, removed: p.reported.removed + e.removed };
+    this.compare(p, now);
+    this.postList();
+    if (p.id === this.showing) this.postText(p);
+  }
+
+  /** The files were noted for commands just now (commandFiles.ts). */
+  baseline(): void {
+    this.base = this.clock;
+    this.settled.clear();
+  }
+
+  /** A command changed this file. `before` is from the baseline. `others`: the user saved it as well since then. */
+  command(abs: string, before: FileState | undefined, others: boolean): void {
+    for (const t of this.open.values()) if (t.abs === abs) return; // an edit is running; we look again after the turn
+    const now = this.host.read(abs);
+    const from = this.settled.get(abs) ?? before;
+    let p = this.pending.get(abs);
+    if (!p) {
+      if (from && same(from, now)) return;
+      const order = ++this.clock;
+      p = { id: `change-${order}`, abs, order, before: from, left: now, at: 0, now, others: false, reported: { added: 0, removed: 0 }, counts: { added: 0, removed: 0 } };
+      this.pending.set(abs, p);
+    } else if (from && p.order > this.base) {
+      // Listed by an edit that came after the command: the text before both is the one to go back to.
+      p.before = from;
+      p.chain = undefined;
+    }
+    if (others) p.others = true;
+    p.left = now;
+    p.at = ++this.clock;
     this.compare(p, now);
     this.postList();
     if (p.id === this.showing) this.postText(p);
@@ -511,6 +545,7 @@ export class Changes {
   /** Forget a file. An edit that is running must not take a state from before that as its "before". */
   private drop(p: Pending): void {
     this.pending.delete(p.abs);
+    this.settled.set(p.abs, p.left);
     for (const t of this.open.values()) {
       if (t.abs === p.abs) t.seen = [...t.seen.filter((s) => s.at > p.at), { state: p.left, at: p.at }];
     }
@@ -536,7 +571,7 @@ export class Changes {
     const stuck = this.stuck(p);
     return {
       id: p.id, name: this.host.name(p.abs), ...(file ? { file } : {}),
-      state: p.before?.kind === 'missing' ? 'created' : 'edited', ...p.counts, ...(stuck ? { stuck } : {}),
+      state: p.now.kind === 'missing' ? 'deleted' : p.before?.kind === 'missing' ? 'created' : 'edited', ...p.counts, ...(stuck ? { stuck } : {}),
     };
   }
 

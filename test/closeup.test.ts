@@ -125,3 +125,22 @@ describe('what fits', () => {
     expect(performance.now() - start).toBeLessThan(100);
   });
 });
+
+describe('several agents at once', () => {
+  const nodes = [table('t'), ...range(6).flatMap((i) => [route(`r${i}`), node(`S${i}`)])];
+  const graph = graphOf(nodes, range(6).flatMap((i) => [`S${i}>r${i}`, `r${i}>t`]));
+  const by = (agent: string | undefined, id: string) => edit(`app/${id}.tsx`, { agent });
+
+  it('has room for what each of them changes, and for what that is connected to', () => {
+    const up = closeUpOf(graph, [by('a', 'S0'), by('b', 'S1'), by('c', 'S2'), by('d', 'S3'), by('a', 'S4')])!;
+    expect(up.changed).toEqual(['S0', 'S1', 'S2', 'S3', 'S4']);
+    expect(up.ids).toEqual(expect.arrayContaining(['r0', 'r1', 'r2', 'r3', 'r4', 't']));
+    expect(closeUpOf(graph, range(5).map((i) => by('a', `S${i}`)))!.changed).toHaveLength(3); // one agent: as before
+  });
+
+  it('never drops the last edit of a slower agent', () => {
+    const up = closeUpOf(graph, [by('slow', 'S0'), ...range(5).map((i) => by('fast', `S${i + 1}`))])!;
+    expect(up.changed).toContain('S0');
+    expect(up.changed).toHaveLength(4);
+  });
+});

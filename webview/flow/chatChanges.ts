@@ -150,9 +150,9 @@ export function createChanges(host: ChangesHost): ChatChanges {
     let file!: ChangedFile;
     const name = h('span', { class: 'c-name' });
     const folder = h('span', { class: 'c-folder' });
-    const fresh = h('span', { class: 'c-new' }, 'new');
+    const tag = h('span', { class: 'c-new' });
     const lines = h('span', { class: 'c-count' });
-    const open = h('button', { type: 'button', class: 'c-change', onclick: () => host.review(id) }, name, folder, fresh, lines);
+    const open = h('button', { type: 'button', class: 'c-change', onclick: () => host.review(id) }, name, folder, tag, lines);
     const cross = h('button', { type: 'button', class: 'c-mark c-discard', onclick: (e: MouseEvent) => {
       // After the first click the next file moves up under the pointer: a double-click must not take that one too.
       if (e.detail > 1 || busy || file.stuck) return;
@@ -167,7 +167,9 @@ export function createChanges(host: ChangesHost): ChatChanges {
         const parts = splitName(file.name);
         name.textContent = parts.name;
         folder.textContent = parts.folder;
-        fresh.hidden = file.state !== 'created';
+        tag.hidden = file.state === 'edited';
+        tag.textContent = file.state === 'created' ? 'new' : 'deleted';
+        tag.classList.toggle('gone', file.state === 'deleted');
         fill(lines, ...counts(file.added, file.removed));
         open.title = `Show the change in ${file.name}`;
         if (id === onShow) open.setAttribute('aria-current', 'true');

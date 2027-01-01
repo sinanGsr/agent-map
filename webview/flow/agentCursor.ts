@@ -38,14 +38,20 @@ interface Chip {
 }
 
 export class AgentCursor {
-  private name = h('span', { class: 'name' }, 'AI agent');
+  private name = h('span', { class: 'name' });
   private body = h('div', { class: 'body' }, arrow(), this.name);
   private popups = h('div', { class: 'chips' });
   private pointer = h('div', { class: 'pointer' }, this.body, this.popups);
   private ringEl = h('div', { class: 'ring', hidden: true });
   /** Moves exactly like the map, so what is inside uses map coordinates. */
   private onMap = h('div', { class: 'onmap' }, this.ringEl);
-  el = h('div', { id: 'agent', 'aria-hidden': 'true', hidden: true }, this.onMap, this.pointer);
+  el = h('div', { class: 'agent-cursor', 'aria-hidden': 'true', hidden: true }, this.onMap, this.pointer);
+
+  /** `color`: of an agent Claude started (ChatAgent.color). Claude's own cursor has none. */
+  constructor(private readonly label = 'AI agent', color?: number) {
+    this.name.textContent = label;
+    if (color !== undefined) this.el.dataset.agent = String(color);
+  }
 
   /** Position of the tip on the map. */
   at: Pt = { x: 0, y: 0 };
@@ -59,9 +65,14 @@ export class AgentCursor {
   private ringRect: Rect | null = null;
   private side = '';
   private fade?: number;
+  private stacked = 0;
 
   get visible(): boolean {
     return !this.el.hidden;
+  }
+  /** Fading out. */
+  get leaving(): boolean {
+    return this.fade !== undefined;
   }
   get gliding(): boolean {
     return !!this.glide;
@@ -89,6 +100,13 @@ export class AgentCursor {
     this.ring(null);
     this.clearChips();
     this.el.hidden = true;
+  }
+
+  /** So many others are on the same spot: a step aside, with name and popups where theirs are not. */
+  stack(n: number): void {
+    if (n === this.stacked) return;
+    this.stacked = n;
+    this.el.style.setProperty('--n', String(n));
   }
 
   // ---------- moving ----------
@@ -131,7 +149,7 @@ export class AgentCursor {
   sync(cam: Camera, view: { w: number; h: number }): void {
     if (this.el.hidden) return;
     if (this.ringRect) this.onMap.style.transform = `translate(${cam.x}px, ${cam.y}px) scale(${cam.z})`;
-    const x = Math.max(8, Math.min(view.w - 22, this.at.x * cam.z + cam.x));
+    const x = Math.max(8, Math.min(view.w - 22, this.at.x * cam.z + cam.x - this.stacked * 16));
     const y = Math.max(8, Math.min(view.h - 48, this.at.y * cam.z + cam.y));
     this.pointer.style.transform = `translate(${x}px, ${y}px)`;
     // Near an edge the texts go to the other side.
@@ -152,7 +170,7 @@ export class AgentCursor {
     this.reach = reach;
     this.motionZoom = zoom;
     this.el.classList.toggle('waiting', mood === 'wait');
-    const label = mood === 'wait' ? 'Needs your OK' : 'AI agent';
+    const label = mood === 'wait' ? 'Needs your OK' : this.label;
     if (this.name.textContent !== label) this.name.textContent = label;
     if (mood === 'rest' || still.matches) return;
     const w = Math.min(44, (reach?.w ?? 0) * zoom * 0.3);

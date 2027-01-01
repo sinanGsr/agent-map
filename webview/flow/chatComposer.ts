@@ -4,6 +4,7 @@ import { icon } from './chatIcons';
 import { createMenu, type MenuRow } from './chatMenu';
 import { ago, effortLabel, effortName, modelInUse, modelLabel, modelName as nameOf, MODES, searchCommands } from './chatModel';
 import { commandRows, createSuggest } from './chatSuggest';
+import { createUsage } from './chatUsage';
 import { fill, h } from './dom';
 
 export interface ComposerHost {
@@ -241,6 +242,7 @@ export function createComposer(host: ComposerHost, draft: string): Composer {
   const mentionEditor = h('button', { type: 'button', class: 'c-mode c-editor', onclick: () => insert(editor.text) }, icon('file'), editorName);
   mentionEditor.hidden = true;
 
+  const usage = createUsage();
   const meter = h('span', { class: 'c-meter', role: 'img' });
 
   // ---------- frame ----------
@@ -250,7 +252,7 @@ export function createComposer(host: ComposerHost, draft: string): Composer {
     host.post({ type: 'chatStop' });
     text.focus(); // the button goes away
   } }, icon('stop'));
-  const box = h('div', { class: 'c-box' }, suggest.el, chips, text, note, 
+  const box = h('div', { class: 'c-box' }, suggest.el, chips, text, note, usage.el,
     h('div', { class: 'c-tools' }, attach.el, commands, mentionEditor, h('span', { class: 'c-gap' }), meter),
     h('div', { class: 'c-tools' }, mode.el, model.el, effort.el, h('span', { class: 'c-gap' }), stop, send));
   // The whole box looks like the text field, so a click anywhere in it starts typing.
@@ -311,6 +313,9 @@ export function createComposer(host: ComposerHost, draft: string): Composer {
           info = msg.info;
           draw();
           if (text.value.startsWith('/')) showCommands(text.value.slice(1, text.selectionStart));
+          break;
+        case 'chatUsage':
+          usage.set(msg.usage);
           break;
         case 'chatPast':
           past = msg.chats;

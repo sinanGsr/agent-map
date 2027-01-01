@@ -52,10 +52,14 @@ You type, *your own* Claude Code does the work, and the map shows where.
 3. Watch the **AI agent** cursor. It moves to the screen, route or table Claude is working on, down to the button or field when that is clear from the code.
 4. When Claude changes code, the map zooms in on that: the screen, and above it the routes and tables it is connected to, with what changed in them. Your map comes back when the work is done, or at once with **Show whole map** (Esc).
 5. When the cursor turns yellow and says **Needs your OK**, look at the change in the chat and click **Allow** or **Deny**. If the map is hidden, a message tells you, and **Claude needs your OK** in the status bar brings you there.
-6. When it says **Done**, the screen on the map already shows the change.
-7. Above the text box is a list of the files that changed. Click one to see the change in code, in the place of the map. The tick keeps it, the cross puts the file back as it was, with **Undo** if that was a mistake.
+6. When Claude starts several agents, each has its own cursor with its name and color, and the list above the text box shows what each one is doing.
+7. When it says **Done**, the screen on the map already shows the change.
+8. The bar in the text box shows how much of the 5-hour limit of your Claude plan is left. Point at it to see the weekly limit too. With an API key there is no such limit, and no bar.
+9. Above the text box is a list of the files that changed. Click one to see the change in code, in the place of the map. The tick keeps it, the cross puts the file back as it was, with **Undo** if that was a mistake.
 
-The list holds what Claude edited in this chat. Files changed by a command that Claude ran are not in it, and reloading the window empties it: the changes themselves stay in your files.
+The list holds what Claude changed in this chat, with its edit tools or with a command such as `sed`. Changes by commands are found with Git, so they are missing in a folder without Git and for files Git ignores. Something else that writes files while a command runs, such as Claude in another window, can end up in the list too: look at the change before you discard it. Reloading the window empties the list: the changes themselves stay in your files.
+
+A click on a changed card on the map shows its change as well, until you keep or discard it.
 
 ![The AI agent cursor on the new "Cancel booking" button](docs/cursor.png)
 

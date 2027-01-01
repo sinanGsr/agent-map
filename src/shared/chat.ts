@@ -100,7 +100,7 @@ export interface ChangedFile {
   name: string;
   /** File key, when the file belongs to the map. */
   file?: string;
-  state: 'edited' | 'created';
+  state: 'edited' | 'created' | 'deleted';
   /** Lines, compared with the file before Claude touched it. */
   added: number;
   removed: number;
@@ -131,12 +131,41 @@ export interface ChatStatus {
   context?: number;
 }
 
+/** An agent Claude started for a part of the work. Several work at the same time, each with a cursor of its own. */
+export interface ChatAgent {
+  id: string;
+  /** What it is for, in Claude's words: "Add line to users routes". */
+  name: string;
+  /** Claude Code's type of agent: "general-purpose". */
+  kind?: string;
+  /** 0 to AGENT_COLORS - 1. The same in the chat and on the map: `data-agent` sets `--who` (flow.css). */
+  color: number;
+  status: 'running' | 'done' | 'failed';
+  /** What it does now, in a few words. */
+  doing?: string;
+}
+export const AGENT_COLORS = 6;
+
+/** How much of the user's Claude plan is used. A limit that does not apply, or is not known, is missing. */
+export interface ChatUsage {
+  fiveHour?: UsageLimit;
+  week?: UsageLimit;
+}
+export interface UsageLimit {
+  /** Percent, 0 to 100. */
+  used: number;
+  /** When it starts again from 0, in milliseconds. */
+  resetsAt: number;
+}
+
 /**
  * What Claude Code is doing right now, for the cursor. Derived from its event stream: costs no tokens.
  * A tool gives 'start' when Claude calls it and 'end' with the same id when it is finished.
  */
 export interface AgentStep {
   id: string;
+  /** Which agent does this: `ChatAgent.id`. Missing: Claude itself. Only Claude itself has 'think' and 'done'. */
+  agent?: string;
   phase: 'start' | 'end';
   /** think: between tools. wait: needs the user's permission or answer. done: the whole turn is over. */
   action: 'think' | 'read' | 'search' | 'edit' | 'create' | 'run' | 'wait' | 'done';
@@ -160,6 +189,11 @@ export type ChatToWebview =
   | { type: 'chatItem'; item: ChatItem }
   | { type: 'chatStatus'; status: ChatStatus }
   | { type: 'agentStep'; step: AgentStep }
+  /** All agents of the present work, also the finished ones, in the order they were started. Empty: none. Comes
+      before the first step of a new agent. 'done' comes only after all of them are finished. */
+  | { type: 'chatAgents'; agents: ChatAgent[] }
+  /** Empty: not known, or no plan with limits (an API key). */
+  | { type: 'chatUsage'; usage: ChatUsage }
   /** null: not known yet. */
   | { type: 'chatInfo'; info: ChatInfo | null }
   | { type: 'chatPast'; chats: ChatPast[] }

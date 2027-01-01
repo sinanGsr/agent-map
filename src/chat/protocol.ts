@@ -1,7 +1,9 @@
 // Turns the stream-json lines of Claude Code into chat entries, cursor steps and "is it busy".
 // Pure: no `vscode`, no file system (see ToolEnv), so it is unit-tested with recorded lines.
 // Unknown and broken lines are skipped: a newer Claude Code must not break the chat.
-import type { AgentStep, ChatItem } from '../shared/chat';
+import type { AgentStep, ChatAgent, ChatItem, ChatUsage } from '../shared/chat';
+import { Agents, isAgentTool } from './agents';
+import { parseLimits } from './info';
 import {
   actionOf, changeFacts, detailOf, filePathOf, isObject, isSilent, objects, questionsOf, resultFacts, reviewOf, str,
   type Json, type ToolEnv,
@@ -10,6 +12,8 @@ import {
 export type ProtocolEvent =
   | { type: 'item'; item: ChatItem }
   | { type: 'step'; step: AgentStep }
+  | { type: 'agents'; agents: ChatAgent[] }
+  | { type: 'usage'; usage: ChatUsage }
   /** To be written to Claude Code as one line. */
   | { type: 'reply'; message: Json }
   | { type: 'session'; id: string }
@@ -20,7 +24,7 @@ export type ProtocolEvent =
   /** The same facts the hooks would report, for the change sets. */
   | { type: 'turnStart'; prompt: string }
   | { type: 'turnEnd' }
-  | { type: 'toolStart'; id: string; tool: string; abs?: string }
+  | { type: 'toolStart'; id: string; tool: string; abs?: string; agent?: string; input: Json }
   /** The tool runs any moment now: its call is complete, or the user has just allowed it. */
   | { type: 'toolReady'; id: string }
   /** `result`: Claude Code's structured result, only when it is clear that it belongs to this tool. */
@@ -39,6 +43,8 @@ interface Tool {
   /** Only for tools of the main conversation: subagents move the cursor, but do not fill the chat. */
   item?: ToolItem;
   step?: AgentStep;
+  /** Set for everything a subagent does, also one we know nothing else about. */
+  parent?: string;
   /** The complete call has been handled, not just the streamed beginning. */
   complete: boolean;
 }
@@ -64,6 +70,15 @@ export class Protocol {
   stopping = false;
 
   private inTurn = false;
+  /** Claude has answered, but its agents still work in the background. They wake it up when they are done. */
+  private resting = false;
+  /** An agent finished after the last request to the model went out, so Claude does not know yet. */
+  private untold = false;
+  /** Older versions do not say when a request goes out; then its first word has to do. */
+  private reportsRequests = false;
+  /** It is going on with their results; its first word may take a while. */
+  private woken = false;
+  private readonly agents = new Agents();
   /** Claude Code has started on this turn, so a result will come. */
   private started = false;
   private seq = 0;
@@ -88,10 +103,32 @@ export class Protocol {
     private readonly prefix = '',
   ) {}
 
+  /** The agents of this work, and what the running ones do: for a webview that was just (re)loaded. */
+  currentAgents(): { agents: ChatAgent[]; steps: AgentStep[] } {
+    return { agents: this.agents.list(), steps: [...this.tools.values()].flatMap((t) => (t.step?.agent ? [t.step] : [])) };
+  }
+
+  runningTasks(): string[] {
+    return this.agents.runningTasks();
+  }
+
+  /** All agents are done, and Claude should go on with that any moment. It does not always: see `noWake`. */
+  get awaitsWake(): boolean {
+    return this.resting && !this.woken && !this.agents.running;
+  }
+  /** Nothing came: then this was the end. */
+  noWake(): ProtocolEvent[] {
+    if (this.awaitsWake) {
+      this.endTurn();
+      this.goIdle();
+    }
+    return this.flush();
+  }
+
   /** The step to show to a webview that was just (re)loaded. */
   currentStep(): AgentStep | undefined {
     if (!this.busy) return undefined;
-    const open = [...[...this.waiting.values()].map((w) => w.step), ...[...this.tools.values()].reverse().flatMap((t) => t.step ?? [])];
+    const open = [...[...this.waiting.values()].map((w) => w.step), ...[...this.tools.values()].reverse().flatMap((t) => (t.step && !t.step.agent ? [t.step] : []))];
     return open[0] ?? (this.last?.action === 'think' ? this.last : { id: `${this.prefix}think`, phase: 'start', action: 'think' });
   }
 
@@ -100,7 +137,7 @@ export class Protocol {
     this.busy = true;
     this.unread.set(id, { text, state: 'sent' });
     this.item({ id, kind: 'user', text, ...(images ? { images } : {}) });
-    if (!this.inTurn) this.beginTurn(text || 'Image');
+    if (!this.inTurn || this.resting) this.beginTurn(text || 'Image');
     return this.flush();
   }
 
@@ -155,9 +192,16 @@ export class Protocol {
       case 'system': {
         const session = str(m.session_id);
         if (m.subtype === 'init' && session) this.push({ type: 'session', id: session });
+        if (m.subtype === 'init' && this.resting) this.woken = true;
         const mode = str(m.permissionMode);
         // At the start as well: an organization can switch a mode off, and then Claude Code uses another one.
         if ((m.subtype === 'status' || m.subtype === 'init') && mode) this.push({ type: 'mode', mode });
+        if (m.status === 'requesting') {
+          this.reportsRequests = true;
+          this.untold = false;
+        }
+        const ended = this.agents.task(m);
+        if (ended) this.agentEnded(ended);
         break;
       }
       case 'command_lifecycle':
@@ -190,6 +234,11 @@ export class Protocol {
         if (id) this.push({ type: 'response', id, ...(r.subtype === 'error' ? { error: str(r.error) ?? 'failed' } : { data: r.response }) });
         break;
       }
+      case 'rate_limit_event': {
+        const usage = parseLimits(m.rate_limit_info);
+        if (usage) this.push({ type: 'usage', usage });
+        break;
+      }
       case 'result':
         this.result(m);
         break;
@@ -201,6 +250,8 @@ export class Protocol {
   private beginTurn(prompt: string): void {
     this.busy = true;
     this.inTurn = true;
+    this.resting = this.untold = false;
+    if (prompt) this.agents.clearFinished();
     this.started = false;
     this.stopping = false;
     this.lastText = '';
@@ -208,8 +259,30 @@ export class Protocol {
     this.think();
   }
 
+  /** Claude itself is done for now, its agents are not: for the user the work goes on. */
+  private rest(): void {
+    for (const t of [...this.tools.values()]) if (!t.parent) this.finish(t, false, { added: 0, removed: 0 }, 'Stopped');
+    for (const item of this.streaming.splice(0)) this.item({ ...item, streaming: false });
+    this.resting = true;
+    this.woken = false;
+    this.started = false;
+    this.lastText = '';
+    this.think();
+  }
+
+  private agentEnded(id: string): void {
+    // Stopped in the middle of something.
+    for (const t of [...this.tools.values()]) if (t.parent === id) this.finish(t, false, { added: 0, removed: 0 }, 'Stopped');
+    this.untold = true;
+    if (!this.stopping || !this.awaitsWake) return;
+    this.endTurn(); // after Stop nobody wakes Claude up
+    this.goIdle();
+  }
+
   /** Close what the turn left open. Interrupted calls never get a result of their own. */
   private endTurn(): void {
+    this.agents.endAll();
+    this.resting = this.untold = false;
     for (const id of [...this.waiting.keys()]) this.settle(id, false);
     for (const t of [...this.tools.values()]) this.finish(t, false, { added: 0, removed: 0 }, 'Stopped');
     for (const item of this.streaming.splice(0)) this.item({ ...item, streaming: false });
@@ -235,7 +308,7 @@ export class Protocol {
     this.unread.delete(id);
     // Read in the middle of a turn, it belongs to that turn. Otherwise it starts the next one.
     if (state === 'started') {
-      if (!this.inTurn) this.beginTurn(msg.text);
+      if (!this.inTurn || this.resting) this.beginTurn(msg.text);
       this.started = true;
     } else if (!this.unread.size && !(this.inTurn && this.started)) {
       this.endTurn(); // taken back before it began: there will be no result
@@ -254,11 +327,13 @@ export class Protocol {
     } else if (text && !this.lastText) {
       this.item({ id: this.newId('text'), kind: 'assistant', text }); // e.g. the output of a slash command
     }
-    this.endTurn();
+    const goesOn = this.agents.running > 0 || (this.untold && !stopped);
+    if (goesOn) this.rest();
+    else this.endTurn();
     for (const id of Array.isArray(m.user_message_uuids) ? m.user_message_uuids : []) this.unread.delete(id);
     // A message sent during the turn may get a turn of its own right after this result.
     if (!this.reportsMessages) this.unread.clear();
-    if (!this.unread.size) this.goIdle();
+    if (!this.unread.size && !goesOn) this.goIdle();
   }
 
   // --- text ---
@@ -270,6 +345,8 @@ export class Protocol {
         // Also without a message from us: a background task that finished wakes Claude up.
         if (parent) break;
         if (!this.inTurn) this.beginTurn('');
+        this.resting = false;
+        if (!this.reportsRequests) this.untold = false;
         this.started = true;
         break;
       case 'content_block_start': {
@@ -345,9 +422,9 @@ export class Protocol {
       const abs = file ? this.env.resolve(file) : undefined;
       // Asked as early as possible: after Write ran, the file exists either way.
       const existed = name === 'Write' && abs ? this.env.exists(abs) : undefined;
-      t = { id, name, input, abs, existed, complete };
+      t = { id, name, input, abs, existed, complete, parent };
       this.tools.set(id, t);
-      this.push({ type: 'toolStart', id, tool: name, abs });
+      this.push({ type: 'toolStart', id, tool: name, abs, input, ...(this.agents.has(parent) ? { agent: parent } : {}) });
     }
     t.input = input;
     t.complete = complete;
@@ -359,11 +436,17 @@ export class Protocol {
       t.item = { id, kind: 'tool', tool: name, detail: detailOf(input, this.env), ...(file ? { file } : {}), status: 'running' };
       this.item(t.item);
     }
+    if (isAgentTool(name)) {
+      if (complete) this.agents.start(id, input);
+      return; // its own cursor shows it
+    }
     const file = t.abs && this.env.fileKey(t.abs);
+    const agent = this.agents.has(parent) ? parent : undefined;
+    if (agent && complete) this.agents.doing(agent, doingOf(name, t.existed, input, this.env));
     const facts = complete && t.abs ? changeFacts(name, input, t.abs, this.env) : {};
     // The same start again is only useful when it brings something new.
     if (!isNew && !Object.keys(facts).length) return;
-    t.step = { id, phase: 'start', action: actionOf(name, t.existed), ...(file ? { file } : {}), ...facts };
+    t.step = { id, ...(agent ? { agent } : {}), phase: 'start', action: actionOf(name, t.existed), ...(file ? { file } : {}), ...facts };
     this.step(t.step);
   }
 
@@ -373,7 +456,10 @@ export class Protocol {
     const ok = r.is_error !== true;
     const facts = ok ? resultFacts(t.name, t.input, details) : { added: 0, removed: 0 };
     this.finish(t, ok, facts, ok ? undefined : this.errorText(t, r), details);
-    if (this.inTurn) this.think();
+    // "Launched" is not the end: that comes as a message about its task.
+    const launched = ok && isObject(details) && (details.isAsync === true || details.status === 'async_launched');
+    if (isAgentTool(t.name) && !launched) this.agents.end(t.id, ok);
+    if (this.inTurn && !this.resting && !t.parent) this.think();
   }
 
   private errorText(t: Tool, r: Json): string {
@@ -424,7 +510,8 @@ export class Protocol {
     };
     // The cursor waits at the place of the change, so the user sees what the question is about.
     const facts = abs ? changeFacts(tool, input, abs, this.env) : {};
-    const step: AgentStep = { id: `wait-${requestId}`, phase: 'start', action: 'wait', ...(file ? { file } : {}), ...facts };
+    const agent = this.tools.get(toolId ?? '')?.step?.agent;
+    const step: AgentStep = { id: `wait-${requestId}`, ...(agent ? { agent } : {}), phase: 'start', action: 'wait', ...(file ? { file } : {}), ...facts };
     this.waiting.set(requestId, { item, input, toolId, step });
     this.item(item);
     this.step(step);
@@ -443,12 +530,12 @@ export class Protocol {
 
   /** Once per pause between tools, not per streamed word. */
   private think(): void {
-    if (this.last?.action === 'think' || this.waiting.size || [...this.tools.values()].some((t) => t.step)) return;
+    if (this.last?.action === 'think' || this.waiting.size || [...this.tools.values()].some((t) => t.step && !t.parent)) return;
     this.step({ id: this.newId('think'), phase: 'start', action: 'think' });
   }
 
   private step(step: AgentStep): void {
-    this.last = step;
+    if (!step.agent) this.last = step;
     this.push({ type: 'step', step });
   }
 
@@ -461,14 +548,29 @@ export class Protocol {
   }
 
   private push(e: ProtocolEvent): void {
+    this.tellAgents(); // whoever gets a step of an agent must know the agent
     this.out.push(e);
   }
 
+  private tellAgents(): void {
+    const agents = this.agents.take();
+    if (agents) this.out.push({ type: 'agents', agents });
+  }
+
   private flush(): ProtocolEvent[] {
+    this.tellAgents();
     const out = this.out;
     this.out = [];
     return out;
   }
+}
+
+/** "Editing server/users.js". For a command Claude's own description of it says more than the command. */
+function doingOf(tool: string, existed: boolean | undefined, input: Json, env: ToolEnv): string {
+  const action = actionOf(tool, existed);
+  if (action === 'run') return str(input.description) ?? detailOf(input, env);
+  const verb = { read: 'Reading', search: 'Searching', edit: 'Editing', create: 'Creating' }[action as 'read'];
+  return `${verb} ${detailOf(input, env)}`;
 }
 
 function contentOf(m: Json): Json[] {

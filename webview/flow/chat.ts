@@ -1,6 +1,7 @@
 // The chat at the right of the map. It only shows and sends; the conversation itself lives in the extension.
 // Here: the frame (width, folding away, "Working…") and the messages. See chatList.ts and chatComposer.ts.
-import type { ChangedFile, ChatFromWebview, ChatStatus, ChatToWebview } from '../../src/shared/chat';
+import type { ChangedFile, ChatAgent, ChatFromWebview, ChatStatus, ChatToWebview } from '../../src/shared/chat';
+import { createAgents, workingWith } from './chatAgents';
 import { createChanges } from './chatChanges';
 import { createComposer } from './chatComposer';
 import { createDrop } from './chatDrop';
@@ -52,6 +53,9 @@ export function createChat(host: ChatHost): Chat {
   /** Files Claude changed that wait for keep or discard. */
   let pending: ChangedFile[] = [];
   const changes = createChanges({ post: host.post, review: host.review, announce, focusLost: () => composer.focus() });
+  /** The agents Claude started. */
+  let team: ChatAgent[] = [];
+  const agents = createAgents(announce);
   const list = createList({
     post: host.post,
     open: host.open,
@@ -97,7 +101,7 @@ export function createChat(host: ChatHost): Chat {
   }, uris: (uris) => host.post({ type: 'chatDropped', uris }) });
   const working = h('div', { class: 'c-working' });
   const handle = h('div', { class: 'c-handle', role: 'separator', tabindex: 0, 'aria-orientation': 'vertical', 'aria-label': 'Resize the chat', title: 'Drag to resize, double-click for the normal width' });
-  const foot = h('div', { class: 'c-foot' }, h('div', { class: 'c-col' }, working, changes.el, composer.el));
+  const foot = h('div', { class: 'c-foot' }, h('div', { class: 'c-col' }, working, agents.el, changes.el, composer.el));
   const el = h('section', { id: 'chat', 'aria-label': 'Chat with Claude Code' }, handle, head, list.el, intro, foot, spoken);
   el.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !e.isComposing && status.busy) host.post({ type: 'chatStop' });
@@ -174,7 +178,7 @@ export function createChat(host: ChatHost): Chat {
     if (!status.busy) return;
     const waiting = list.waiting();
     working.classList.toggle('waiting', waiting);
-    fill(working, h('i', { class: `c-dot ${waiting ? 'ask' : 'running'}` }), waiting ? 'Waiting for your answer' : 'Working…', !waiting && seconds);
+    fill(working, h('i', { class: `c-dot ${waiting ? 'ask' : 'running'}` }), h('span', { class: 'c-what' }, waiting ? 'Waiting for your answer' : workingWith(team)), !waiting && seconds);
   }
   function setStatus(next: ChatStatus): void {
     if (next.busy && !timer) {
@@ -188,6 +192,7 @@ export function createChat(host: ChatHost): Chat {
     status = next;
     composer.status(next);
     changes.busy(next.busy);
+    agents.busy(next.busy);
     drawWorking();
   }
 
@@ -213,6 +218,13 @@ export function createChat(host: ChatHost): Chat {
         case 'agentStep':
         case 'chatChangeText':
           break; // for the cursor on the map and the review
+        case 'chatAgents': {
+          const before = workingWith(team);
+          team = msg.agents;
+          agents.agents(team);
+          if (workingWith(team) !== before) drawWorking();
+          break;
+        }
         case 'chatChanges':
           pending = msg.files;
           changes.files(pending);

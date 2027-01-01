@@ -1,0 +1,33 @@
+{"type": "system", "subtype": "init", "session_id": "s"}
+{"type": "system", "subtype": "status", "status": "requesting"}
+{"type": "stream_event", "event": {"type": "message_start"}, "parent_tool_use_id": null}
+{"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_use", "id": "toolu_01XSN2hHoH6fx8d9xLuks6EM", "name": "Agent", "input": {"description": "Add line to users routes", "subagent_type": "general-purpose"}}]}}
+{"type": "system", "subtype": "task_started", "task_id": "a3466d2cb37254264", "tool_use_id": "toolu_01XSN2hHoH6fx8d9xLuks6EM", "description": "Add line to users routes", "subagent_type": "general-purpose", "task_type": "local_agent"}
+{"type": "user", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_01XSN2hHoH6fx8d9xLuks6EM", "content": "ok"}]}, "tool_use_result": {"isAsync": true, "status": "async_launched"}}
+{"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_use", "id": "toolu_01D1c5JfD3XJ6bJ2fWg2FtzE", "name": "Agent", "input": {"description": "Add line to trips routes", "subagent_type": "general-purpose"}}]}}
+{"type": "system", "subtype": "task_started", "task_id": "a6c1911006d44dd91", "tool_use_id": "toolu_01D1c5JfD3XJ6bJ2fWg2FtzE", "description": "Add line to trips routes", "subagent_type": "general-purpose", "task_type": "local_agent"}
+{"type": "user", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_01D1c5JfD3XJ6bJ2fWg2FtzE", "content": "ok"}]}, "tool_use_result": {"isAsync": true, "status": "async_launched"}}
+{"type": "system", "subtype": "status", "status": "requesting"}
+{"type": "assistant", "parent_tool_use_id": "toolu_01XSN2hHoH6fx8d9xLuks6EM", "message": {"content": [{"type": "tool_use", "id": "toolu_01DPPD7JoyaDtPS8yzZWqo55", "name": "Bash", "input": {"command": "sed -i '' '$a\\\n// users' routes/users.js", "description": "Append a line to routes/users.js in the live scratchpad directory"}}]}}
+{"type": "stream_event", "event": {"type": "message_start"}, "parent_tool_use_id": null}
+{"type": "user", "parent_tool_use_id": "toolu_01XSN2hHoH6fx8d9xLuks6EM", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_01DPPD7JoyaDtPS8yzZWqo55", "content": "ok"}]}, "tool_use_result": {}}
+{"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": "text"}]}}
+{"type": "result", "subtype": "success", "is_error": false, "result": "text"}
+{"type": "assistant", "parent_tool_use_id": "toolu_01D1c5JfD3XJ6bJ2fWg2FtzE", "message": {"content": [{"type": "tool_use", "id": "toolu_011y1utA7dZ3H3pLUmKNgx2m", "name": "Bash", "input": {"command": "sed -i '' '$a\\\n// trips' routes/trips.js", "description": "Append \"// trips\" line to routes/trips.js in the live directory"}}]}}
+{"type": "user", "parent_tool_use_id": "toolu_01D1c5JfD3XJ6bJ2fWg2FtzE", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_011y1utA7dZ3H3pLUmKNgx2m", "content": "ok"}]}, "tool_use_result": {}}
+{"type": "assistant", "parent_tool_use_id": "toolu_01XSN2hHoH6fx8d9xLuks6EM", "message": {"content": [{"type": "text", "text": "text"}]}}
+{"type": "system", "subtype": "task_updated", "task_id": "a3466d2cb37254264", "patch": {"status": "completed"}}
+{"type": "system", "subtype": "task_notification", "task_id": "a3466d2cb37254264", "tool_use_id": "toolu_01XSN2hHoH6fx8d9xLuks6EM", "status": "completed"}
+{"type": "system", "subtype": "init", "session_id": "s"}
+{"type": "system", "subtype": "status", "status": "requesting"}
+{"type": "assistant", "parent_tool_use_id": "toolu_01D1c5JfD3XJ6bJ2fWg2FtzE", "message": {"content": [{"type": "text", "text": "text"}]}}
+{"type": "system", "subtype": "task_updated", "task_id": "a6c1911006d44dd91", "patch": {"status": "completed"}}
+{"type": "system", "subtype": "task_notification", "task_id": "a6c1911006d44dd91", "tool_use_id": "toolu_01D1c5JfD3XJ6bJ2fWg2FtzE", "status": "completed"}
+{"type": "stream_event", "event": {"type": "message_start"}, "parent_tool_use_id": null}
+{"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": "text"}]}}
+{"type": "result", "subtype": "success", "is_error": false, "result": "text"}
+{"type": "system", "subtype": "init", "session_id": "s"}
+{"type": "system", "subtype": "status", "status": "requesting"}
+{"type": "stream_event", "event": {"type": "message_start"}, "parent_tool_use_id": null}
+{"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": "text"}]}}
+{"type": "result", "subtype": "success", "is_error": false, "result": "text"}
